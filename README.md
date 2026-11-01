@@ -139,11 +139,13 @@ Once verified, the gate clears.
 - Does not catch uncertainty that was never stated
 - Does not block the model from *saying* a wrong value in prose — only from *writing* it to a file or command
 
+**Known issue (November 2026):** the PreToolUse gate (`python3 -m credence.hooks`) only enforces when `CREDENCE_SESSION_ID` is set. Without it, the observer files constraints under an id derived from the working directory, which the gate never reads, so nothing is blocked. The Rust gate filters by Claude Code's own session id and reads `CREDENCE_DB_PATH` rather than `CREDENCE_DB`, so it can miss them too. Making the ids match is planned, together with a stricter value-level match: the current two-shared-words rule over-blocks once it enforces.
+
 ---
 
 ## Measured results
 
-46% of uncertainty qualifiers are stripped by Claude Haiku during context compression. Credence blocks 100% of those writes (n=50, bootstrap CI: [0%–0%]).
+46% of uncertainty qualifiers are stripped by Claude Haiku during context compression. Credence's probe skips compression for 100% of those segments (n=50), so no qualifier is lost.
 
 Validated across 7 open-weight models (Qwen, Mistral, Llama, Phi, Gemma) from 5 organizations: same failure mode, same block rate.
 

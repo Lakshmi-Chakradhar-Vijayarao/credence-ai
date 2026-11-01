@@ -18,19 +18,21 @@ All results measured fresh. All conditions use Claude Opus 4.7 unless noted. All
 
 | Condition | EQL Rate (EQLR) | False Certainty Rate (FCR) | 95% CI (FCR) |
 |---|---|---|---|
-| **Naive Haiku compression** | **46.0%** | **6.0%** | [1.3%, 16.5%] |
-| **LLMLingua-inspired sim** | **68.0%** | **74.0%** | [59.7%, 85.4%] |
+| **Naive Haiku compression** | **46.0%** | **2.0%** (v3 scorer; v2: 6.0%) | — |
+| **LLMLingua-inspired sim** | **68.0%** | **2.0%** (v3 scorer; v2: 74.0%, inflated) | — |
 | Haiku + prompt instruction ("preserve qualifiers") | 10.0% | n/a | — |
 | **Credence (faithfulness probe)** | **0%** | **0.0%** | [0.0%, 7.1%] |
 | Baseline (full context, no compression) | 0% | 0% | — |
 
-**Result**: Credence eliminates EQL and FCR deterministically. Naive Haiku: EQLR 46%, 1 in 17 downstream answers express false certainty. LLMLingua-inspired sim: EQLR 68%, 3 in 4. Credence: EQLR 0%, FCR 0/50.
+**Result**: Credence eliminates EQL and FCR deterministically. Naive Haiku: EQLR 46%. LLMLingua-inspired sim: EQLR 68%. Under the corrected v3 scorer, downstream false certainty is 2% for both (1 in 50); the earlier 6% and 74% figures came from the v2 scorer, which counted any answer without a vocabulary hedge as falsely certain. Credence: EQLR 0%, FCR 0/50.
 
 **Why prompt instructions fail**: Adding "preserve uncertainty qualifiers" to the Haiku system prompt reduces EQLR to 10% — better, but not deterministic. The remaining 10% is model non-compliance. The faithfulness probe is binary enforcement: either uncertainty markers are present (BLOCK) or they aren't (ALLOW). 100% block rate, n=50.
 
-**Probe mechanism**: 198-term frozenset scan on user turns only. p50=0.011ms. Zero API calls. 100% block rate (50/50 uncertain segments blocked). 0% false positive rate (200 non-uncertain phrases, offline).
+**Probe mechanism**: frozenset scan on user turns only (198 terms when this benchmark ran; 423 in the current code). p50=0.011ms. Zero API calls. 100% block rate (50/50 uncertain segments blocked). 0.5% false positive rate (1 of 200 non-uncertain phrases, offline; `evals/fpr_results.json`).
 
 **What "Credence FCR=0%" means mechanistically**: When the probe fires, Haiku is NOT called — compression is skipped entirely and the downstream model receives the original uncompressed conversation text. This is identical to the baseline condition for these 50 scenarios. The correct framing: the probe achieves 0% FCR by *preventing* the lossy compression event, not by compressing while preserving qualifiers. The contrast with "Haiku + prompt instruction" is meaningful: that condition still calls Haiku (attempts to compress while preserving) and achieves only 90% qualifier survival. The probe eliminates the risk at the source.
+
+**FCR scoring note (v3 correction, 2026)**: the v2 scorer below still counted any answer lacking a vocabulary hedge as falsely certain, which inflated the LLMLingua figure. The v3 scorer (`proper_fcr` in `evals/compression_faithfulness_n50_results.json`) gives 2% for both naive Haiku and the LLMLingua sim. The v2 note is kept for the record.
 
 **FCR scoring note (v2)**: `downstream_certain` is scored as the *absence* of any marker from the 198-term vocabulary used by the probe. A response with "I think" or "it's approximately" or "pending verification" scores FCR=0 (correct). A response with "The rate limit is 50 req/min" (no qualifier) scores FCR=1 (harm). Vocabulary v2 adds 14 impersonal hedging phrases ("pending verification", "unresolved", "cannot definitively", etc.) and markdown stripping that were absent from v1. Original v1 scorer reported naive FCR=34.0% — this was inflated because 14/17 "certain" responses contained out-of-vocabulary hedging language. Corrected v2 naive FCR=6.0% (3/50 genuinely unqualified answers). LLMLingua FCR is robust to the correction (74% vs. 76%) because aggressive compression removes the epistemic signal entirely, leaving the model no hedge to echo.
 
@@ -136,13 +138,13 @@ All offline, zero API calls, 1.8s total runtime.
 |---|---|---|
 | Probe latency p50 | **0.011ms** (7× better than 0.07ms claim) | 1,000 |
 | Probe latency p99 | **0.017ms** | 1,000 |
-| Probe false positive rate | **0%** | 200 non-uncertain phrases |
+| Probe false positive rate | **0.5%** (1/200) | 200 non-uncertain phrases |
 | Probe recall | **100%** | 200 uncertain phrases (167 of 184 markers stress-tested; 17 past-tense/modal variants added after) |
 | J-score gap: confident vs. hedged | **0.344** (0.859 vs. 0.514) | 200 |
 | GTS code annotation precision | **100%** | 50 code blocks |
 | GTS false positive rate | **0%** | 50 unrelated code blocks |
 | Registry write latency p50 | **1.79ms** | 1,000 |
-| Unit tests | **178/178 pass** (11 skipped offline-only) | 178 |
+| Tests | **831 pass**, 1 skipped (`python3 -m pytest tests/`) | 832 |
 
 **Reproduce**: `python -m evals.stress_test` (1.8 seconds, free)
 
@@ -192,17 +194,17 @@ The gate runs before every Write/Edit/Bash/NotebookEdit tool call. At 100 tool c
 
 | Experiment | Credence | Naive/Baseline | Gap |
 |---|---|---|---|
-| FCR — Haiku (n=50) | **0%** [0%, 7.1%] | 6.0% [1.3%, 16.5%] | −6pp |
-| FCR — LLMLingua sim (n=50) | **0%** [0%, 7.1%] | 74.0% [59.7%, 85.4%] | −74pp |
+| FCR — Haiku (n=50) | **0%** [0%, 7.1%] | 2.0% (v3 scorer) | −2pp |
+| FCR — LLMLingua sim (n=50) | **0%** [0%, 7.1%] | 2.0% (v3 scorer; v2 reported 74.0%) | −2pp |
 | Ghost BothRate (n=10 sessions) | **1.000** | 0.200 (naive) | +0.800 |
 | E6 correction recall (n=23) | **100%** | 19.6% (naive) | +80.4pp |
 | E7 chain complete (categorical) | **3/3** | 0/3 (naive) | +3 hops |
 | Cross-session CS-FCR (n=20) | **0%** | 40% (no memory) | −40pp |
-| Probe FP rate (n=200) | **0%** | — | — |
+| Probe FP rate (n=200) | **0.5%** | — | — |
 | Probe recall (n=200) | **100%** | — | — |
 | Probe latency | **0.011ms p50** | — | 7× under claim |
 | Gate latency | **3.4ms** (Rust) | 331ms (Python) | 98× faster |
-| Unit tests | **178/178** | — | 11 skipped (offline-only) |
+| Tests | **831 pass** | — | 1 skipped |
 
 ---
 
@@ -212,7 +214,7 @@ The gate runs before every Write/Edit/Bash/NotebookEdit tool call. At 100 tool c
 # Free, offline — run in 1 minute
 python -m evals.stress_test           # 1.8s, n=1000 probe + n=200 precision/recall
 python -m evals.precision_eval        # CE/GTS/probe false-positive rates
-python3 tests/tests.py                # 178 tests, 11 skipped
+python3 -m pytest tests/              # 831 pass, 1 skipped
 
 # API required — headline experiments
 python -m evals.compression_faithfulness --n 50  # ~$3 — HEADLINE

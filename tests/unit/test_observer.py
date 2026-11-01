@@ -13,6 +13,7 @@ Coverage:
   O6  Payload extraction: string prompt
   O7  Payload extraction: multi-part content list
   O8  Observer exit code is always 0
+  O9  Harness-inserted blocks (task notifications, reminders) are stripped
 """
 
 import sys
@@ -158,3 +159,17 @@ def test_observer_never_blocks(tmp_path):
         cwd=str(ROOT),
     )
     assert result.returncode == 0, f"Observer blocked when it should not: {result.stderr}"
+
+
+# ── O9: Harness-inserted blocks are not user statements ──────────────────────
+
+def test_extract_strips_task_notification():
+    prompt = ("<task-notification>\n<task-id>a64ef673</task-id>\n"
+              "<status>completed</status>\n</task-notification>")
+    assert _extract_text({"prompt": prompt}) == ""
+
+
+def test_extract_strips_reminder_keeps_user_text():
+    prompt = ("<system-reminder>timeout is 30 seconds</system-reminder>\n"
+              "I think the rate limit is 50 req/min.")
+    assert _extract_text({"prompt": prompt}) == "I think the rate limit is 50 req/min."

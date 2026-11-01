@@ -169,16 +169,29 @@ def observe(text: str, session_id: str, db_path: str) -> bool:
         return False
 
 
+# Blocks the harness inserts into the user turn (background-task results,
+# reminders, messages from subagents, slash-command echoes). They are not
+# statements by the user, so they must never be registered as constraints.
+_HARNESS_BLOCK_RE = re.compile(
+    r"<(task-notification|system-reminder|agent-message|command-name|"
+    r"command-message|command-args|local-command-stdout|local-command-caveat)\b"
+    r"[^>]*>.*?</\1>",
+    re.DOTALL,
+)
+
+
 def _extract_text(payload: dict) -> str:
     """Pull user message text from a UserPromptSubmit hook payload."""
     # Claude Code sends the prompt as either a string or a list of content parts
     content = payload.get("prompt", payload.get("message", ""))
     if isinstance(content, list):
-        return " ".join(
+        text = " ".join(
             p.get("text", "") for p in content
             if isinstance(p, dict) and p.get("type") == "text"
         )
-    return str(content) if content else ""
+    else:
+        text = str(content) if content else ""
+    return _HARNESS_BLOCK_RE.sub(" ", text).strip()
 
 
 def main() -> int:
