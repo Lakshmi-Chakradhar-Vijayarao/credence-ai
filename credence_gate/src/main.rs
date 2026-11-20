@@ -79,8 +79,9 @@ const SYNONYM_CLUSTERS: &[&[&str]] = &[
 struct HookInput {
     tool_name: Option<String>,
     tool_input: Option<serde_json::Value>,
-    // Claude Code may also send session info
+    // Claude Code sends the session id and working directory with every hook
     session_id: Option<String>,
+    cwd: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -141,15 +142,69 @@ fn expand_tokens<'a>(
     expanded
 }
 
-fn resolve_db_path() -> String {
-    // Match Python MCP server: CREDENCE_DB_PATH (canonical) → CREDENCE_REGISTRY_PATH (legacy) → default
-    std::env::var("CREDENCE_DB_PATH")
+fn resolve_db_path(cwd: &Option<String>) -> String {
+    // Same order as credence/_resolve.py and the MCP server:
+    // CREDENCE_DB_PATH → CREDENCE_DB → CREDENCE_REGISTRY_PATH → default.
+    // A relative path is resolved against the payload's cwd.
+    let p = std::env::var("CREDENCE_DB_PATH")
+        .or_else(|_| std::env::var("CREDENCE_DB"))
         .or_else(|_| std::env::var("CREDENCE_REGISTRY_PATH"))
-        .unwrap_or_else(|_| DB_PATH.to_string())
+        .unwrap_or_else(|_| DB_PATH.to_string());
+    let path = std::path::Path::new(&p);
+    match cwd {
+        Some(c) if !path.is_absolute() && !c.is_empty() => {
+            std::path::Path::new(c).join(path).to_string_lossy().into_owned()
+        }
+        _ => p,
+    }
 }
 
-fn load_constraints(session_id: &Option<String>) -> Vec<Constraint> {
-    let db_path = resolve_db_path();
+fn resolve_session_id(hook: &HookInput) -> Option<String> {
+    // CREDENCE_SESSION_ID (explicit override) → Claude Code's payload session_id.
+    // The observer files constraints under the same id (credence/_resolve.py).
+    match std::env::var("CREDENCE_SESSION_ID") {
+        Ok(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => hook.session_id.as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+/// Numeric values in text, normalised like credence/hooks.py::_numbers
+/// ("1,000" → "1000", "50.0" → "50"); digits inside identifiers (v2, gpt4) are skipped.
+fn numbers(text: &str) -> HashSet<String> {
+    let cleaned = text.replace('_', " ");
+    let re = Regex::new(r"\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?").unwrap();
+    let bytes = cleaned.as_bytes();
+    let mut out = HashSet::new();
+    for m in re.find_iter(&cleaned) {
+        if m.start() > 0 {
+            let prev = bytes[m.start() - 1] as char;
+            if prev.is_alphanumeric() || prev == '.' {
+                continue;
+            }
+        }
+        let rest = &cleaned[m.end()..];
+        let mut chars = rest.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), _) if c.is_ascii_digit() => continue,
+            (Some('.'), Some(d)) | (Some(','), Some(d)) if d.is_ascii_digit() => continue,
+            _ => {}
+        }
+        let v = m.as_str().replace(',', "");
+        if let Ok(f) = v.parse::<f64>() {
+            if f.fract() == 0.0 {
+                out.insert(format!("{}", f as i64));
+            } else {
+                out.insert(format!("{}", f));
+            }
+        }
+    }
+    out
+}
+
+fn load_constraints(session_id: &Option<String>, cwd: &Option<String>) -> Vec<Constraint> {
+    let db_path = resolve_db_path(cwd);
     let conn = match Connection::open(&db_path) {
         Ok(c) => c,
         Err(_) => return vec![],  // no registry = no constraints = ALLOW
@@ -317,7 +372,8 @@ fn main() {
     }
 
     // Load constraints from registry
-    let constraints = load_constraints(&hook.session_id);
+    let session_id = resolve_session_id(&hook);
+    let constraints = load_constraints(&session_id, &hook.cwd);
     if constraints.is_empty() {
         // No unverified constraints — ALLOW
         std::process::exit(0);
@@ -335,7 +391,10 @@ fn main() {
     let query_tokens = tokenize(&args_text, &stopwords);
     let query_expanded = expand_tokens(&query_tokens, &syn_map);
 
-    // Check each constraint for overlap
+    // Check each constraint: value-level match (same rule as credence/hooks.py).
+    // A constraint that states a number blocks only if that number appears in the
+    // action AND at least one word (or synonym) is shared; otherwise ≥ MIN_OVERLAP words.
+    let action_numbers = numbers(&args_text);
     let mut matched: Vec<(String, String, String, f64)> = vec![];
     for constraint in &constraints {
         let constraint_tokens = tokenize(&constraint.content, &stopwords);
@@ -346,7 +405,15 @@ fn main() {
             .filter(|t| constraint_expanded.contains(*t))
             .collect();
 
-        if overlap.len() >= MIN_OVERLAP {
+        let constraint_numbers = numbers(&constraint.content);
+        let is_match = if constraint_numbers.is_empty() {
+            overlap.len() >= MIN_OVERLAP
+        } else {
+            !overlap.is_empty()
+                && constraint_numbers.iter().any(|n| action_numbers.contains(n))
+        };
+
+        if is_match {
             matched.push((
                 constraint.constraint_id.clone(),
                 constraint.content.clone(),

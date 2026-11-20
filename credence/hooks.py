@@ -33,7 +33,10 @@ Setup (add to your project's .claude/settings.json):
 }
 
 The hook reads the tool call from stdin as JSON (Claude Code hook protocol).
-Session ID is read from CREDENCE_SESSION_ID environment variable.
+Session id and registry path are resolved by credence._resolve, exactly as the
+observer does: CREDENCE_SESSION_ID if set, else Claude Code's payload session_id,
+else an id derived from the working directory. A constraint that states a number
+blocks only when that number appears in the tool call (value-level match).
 
 Exit codes:
   0  — proceed (no unverified constraint overlap)
@@ -83,13 +86,53 @@ _STOPWORDS = frozenset({
     "last", "line", "text", "string", "number", "int", "str", "bool",
 })
 
-_MIN_OVERLAP = 2   # minimum non-stopword terms to trigger a block
+_MIN_OVERLAP = 2   # word overlap needed when the constraint carries no number
+
+# Numbers such as 50, 3600s, 500ms, 1,000, 0.5. Unit suffixes are dropped and
+# thousands separators removed, so "1,000" and "1000" compare equal. Digits that
+# are part of an identifier (v2, gpt4, sha256) are not treated as values.
+_NUMBER_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?![\d.,]*\d)")
 
 
 def _tokenise(text: str) -> set[str]:
-    """Lower-case word tokens, strip punctuation, remove stopwords."""
-    words = re.sub(r"[^\w\s]", " ", text.lower()).split()
+    """Lower-case word tokens; underscores split (RATE_LIMIT -> rate, limit);
+    punctuation stripped; stopwords and tokens shorter than 3 chars removed."""
+    words = re.sub(r"[^\w\s]|_", " ", text.lower()).split()
     return {w for w in words if w not in _STOPWORDS and len(w) >= 3}
+
+
+def _numbers(text: str) -> set[str]:
+    """Numeric values in text, normalised ("1,000" -> "1000", "50.0" -> "50")."""
+    out = set()
+    for m in _NUMBER_RE.finditer(text.replace("_", " ")):
+        v = m.group(1).replace(",", "")
+        try:
+            f = float(v)
+        except ValueError:
+            continue
+        out.add(str(int(f)) if f == int(f) else str(f))
+    return out
+
+
+def _matches(constraint_text: str, action_text: str) -> tuple[bool, list[str]]:
+    """Value-level match.
+
+    - Constraint states a number: block only if that number appears in the action
+      AND at least one content word is shared (a bare "3" is not enough).
+    - Constraint states no number: fall back to >= _MIN_OVERLAP shared words.
+    Returns (matched, evidence tokens).
+    """
+    c_words, a_words = _tokenise(constraint_text), _tokenise(action_text)
+    overlap = c_words & a_words
+    c_nums = _numbers(constraint_text)
+    if c_nums:
+        shared_nums = c_nums & _numbers(action_text)
+        if shared_nums and overlap:
+            return True, sorted(shared_nums) + sorted(overlap)[:5]
+        return False, []
+    if len(overlap) >= _MIN_OVERLAP:
+        return True, sorted(overlap)[:6]
+    return False, []
 
 
 def _flatten(obj, depth: int = 0) -> str:
@@ -118,11 +161,12 @@ def main() -> int:
     action_text = f"{tool_name} {_flatten(tool_input)}"
 
     # --- Locate registry ----------------------------------------------------
-    db_path    = os.environ.get("CREDENCE_DB", "epistemic_registry.db")
-    session_id = os.environ.get("CREDENCE_SESSION_ID", "")
+    from credence._resolve import resolve_db_path, resolve_session_id
+    db_path    = resolve_db_path(payload)
+    session_id = resolve_session_id(payload)
 
-    if not os.path.exists(db_path) or not session_id:
-        # No registry configured → pass through silently
+    if not os.path.exists(db_path):
+        # No registry → nothing can be unverified → pass through
         return 0
 
     try:
@@ -137,17 +181,15 @@ def main() -> int:
         return 0
 
     # --- Overlap check -------------------------------------------------------
-    action_tokens = _tokenise(action_text)
     blocking = []
 
     for c in uncertain:
-        constraint_tokens = _tokenise(c.get("content", ""))
-        overlap = action_tokens & constraint_tokens
-        if len(overlap) >= _MIN_OVERLAP:
+        matched, evidence = _matches(c.get("content", ""), action_text)
+        if matched:
             blocking.append({
                 "constraint_id": c["constraint_id"],
                 "content":       c["content"][:120],
-                "overlap":       sorted(overlap)[:6],
+                "overlap":       evidence,
                 "zone":          c.get("zone", "UNKNOWN"),
             })
 

@@ -1,5 +1,7 @@
 ## PART 2: CODEBASE REFERENCE
 
+> **Status note (November 2026).** The `cams/` package and several modules described below no longer exist in this repository. The CAMS experiment numbers recorded in this file (E1–E8, AUARC and token figures) are historical development notes. They were **not re-verified** against the current code and are **not claims of the current package**. For current, verified behaviour see `README.md` and `EVIDENCE_LEDGER.md`.
+
 This section gives Claude Code a full structural map for development work. It does not need to be read to use the MCP tools.
 
 ## Project in One Paragraph

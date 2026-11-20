@@ -33,7 +33,6 @@ Exit codes: always 0 — observer never blocks.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -136,8 +135,10 @@ def _classify(text: str) -> tuple[bool, str]:
 
 
 def _derive_session_id() -> str:
-    """Stable session id from cwd — matches CLAUDE.md auto-derivation."""
-    return hashlib.md5(os.getcwd().encode()).hexdigest()[:8] + "_auto"
+    """Stable session id from cwd — matches CLAUDE.md auto-derivation.
+    Kept for backward compatibility; hooks use credence._resolve."""
+    from credence._resolve import derive_session_id
+    return derive_session_id()
 
 
 def observe(text: str, session_id: str, db_path: str) -> bool:
@@ -156,17 +157,37 @@ def observe(text: str, session_id: str, db_path: str) -> bool:
     try:
         from credence.registry import CredenceRegistry
         reg = CredenceRegistry(db_path)
-        reg.register(
-            content=text[:500],
-            session_id=session_id,
-            j_score=0.0,
-            zone="LOW",
-            source=source_type,
-            constraint_type="observation",
-        )
-        return True
+        registered = 0
+        # Signals can be spread over two short sentences; keep short messages whole.
+        sentences = _qualifying_sentences(text) or ([text] if len(text) <= 300 else [])
+        for sentence in sentences:
+            ok, src = _classify(sentence)
+            reg.register(
+                content=sentence[:300],
+                session_id=session_id,
+                j_score=0.0,
+                zone="LOW",
+                source=src if ok else source_type,
+                constraint_type="observation",
+            )
+            registered += 1
+        return registered > 0
     except Exception:
         return False
+
+
+def _qualifying_sentences(text: str) -> list[str]:
+    """Register the specific sentences that carry an uncertain value, not the whole
+    message: a constraint must be short enough that word overlap with a later write
+    means something. At most _MAX_PER_MESSAGE per message."""
+    out = []
+    for s in _SENT_SPLIT_RE.split(text):
+        s = s.strip()
+        if len(s) >= 12 and _classify(s)[0]:
+            out.append(s)
+        if len(out) >= _MAX_PER_MESSAGE:
+            break
+    return out
 
 
 # Blocks the harness inserts into the user turn (background-task results,
@@ -174,10 +195,16 @@ def observe(text: str, session_id: str, db_path: str) -> bool:
 # statements by the user, so they must never be registered as constraints.
 _HARNESS_BLOCK_RE = re.compile(
     r"<(task-notification|system-reminder|agent-message|command-name|"
-    r"command-message|command-args|local-command-stdout|local-command-caveat)\b"
-    r"[^>]*>.*?</\1>",
+    r"command-message|command-args|local-command-stdout|local-command-caveat|"
+    r"pasted_content)\b"
+    r"[^>]*>.*?</\1(?:\s+id=\"[^\"]*\")?>",
     re.DOTALL,
 )
+# Pasted material (documents, reviews, logs the user quotes) is not the user's own
+# statement either: registering it made one long paste block every later write.
+
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_MAX_PER_MESSAGE = 5
 
 
 def _extract_text(payload: dict) -> str:
@@ -205,8 +232,9 @@ def main() -> int:
     if not text:
         return 0
 
-    db_path    = os.environ.get("CREDENCE_DB", "epistemic_registry.db")
-    session_id = os.environ.get("CREDENCE_SESSION_ID") or _derive_session_id()
+    from credence._resolve import resolve_db_path, resolve_session_id
+    db_path    = resolve_db_path(payload)
+    session_id = resolve_session_id(payload)
 
     if not os.path.exists(db_path):
         return 0

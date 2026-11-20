@@ -12,7 +12,7 @@ pip install credence-guard
 credence demo   # 30-second smoke test, no API key required
 ```
 
-`[mcp]` adds the FastMCP server for Claude Code. Core package has zero hard dependencies.
+The package depends on `fastmcp` (for the Claude Code MCP server); everything else is standard library.
 
 ---
 
@@ -139,7 +139,11 @@ Once verified, the gate clears.
 - Does not catch uncertainty that was never stated
 - Does not block the model from *saying* a wrong value in prose — only from *writing* it to a file or command
 
-**Known issue (November 2026):** the PreToolUse gate (`python3 -m credence.hooks`) only enforces when `CREDENCE_SESSION_ID` is set. Without it, the observer files constraints under an id derived from the working directory, which the gate never reads, so nothing is blocked. The Rust gate filters by Claude Code's own session id and reads `CREDENCE_DB_PATH` rather than `CREDENCE_DB`, so it can miss them too. Making the ids match is planned, together with a stricter value-level match: the current two-shared-words rule over-blocks once it enforces.
+**Fixed (November 2026):** the gate used to enforce only when `CREDENCE_SESSION_ID` was set, because the observer and the gate disagreed on the session id and the Rust gate read a different database variable. Now the observer, the Python gate and the Rust gate all resolve the session the same way: `CREDENCE_SESSION_ID`, then Claude Code's own hook `session_id`, then an id derived from the working directory. They also resolve the database the same way: `CREDENCE_DB_PATH`, then `CREDENCE_DB`, then `CREDENCE_REGISTRY_PATH`, relative to the project directory. Matching is value-level: a constraint that states a number blocks only when that number appears in the write and at least one word is shared, so `RATE_LIMIT = 50` blocks against "rate limit is 50 req/min" but `RATE_LIMIT = 100` does not. End-to-end regression tests: `tests/unit/test_hooks_gate.py`.
+
+**Remaining limitations:**
+- Constraints registered through the MCP tool `credence_register` carry whatever `session_id` the model passes. The gates see them only if that id matches the hook session; set `CREDENCE_SESSION_ID` to pin one id.
+- The Rust gate also checks cross-session project memories and expands synonyms; the Python gate does neither.
 
 ---
 
@@ -153,7 +157,7 @@ Validated across 7 open-weight models (Qwen, Mistral, Llama, Phi, Gemma) from 5 
 credence demo                     # smoke test, no API key
 credence stats                    # false-positive rate from real gate usage
 credence feedback 1|2|3           # tag last gate block: correct / noise / skip
-python3 -m pytest tests/ -q       # 829 tests
+python3 -m pytest tests/ -q       # 852 tests (851 pass, 1 skipped)
 python3 -m evals.latency_report   # P50/P95/P99
 ```
 
@@ -170,7 +174,7 @@ credence/         pip-installable package
   mcp_server.py   17-tool MCP server
   registry.py     SQLite constraint store
   memory.py       cross-session persistence
-tests/            829 tests
+tests/            852 tests
 evals/            validation studies + multi-model benchmarks
 docs/             technical report, architecture, ETP spec
 credence_gate/    Rust gate (alternative to Python hooks.py)
