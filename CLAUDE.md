@@ -51,6 +51,10 @@ Prepend the returned `system_block` to your internal context. This is how unveri
 
 In this case: `credence_register(content=<exact user statement>, session_id=session_id, source_type="vendor_claim")`
 
+If you know where the value can be verified (a URL, a doc section, a config file), pass it:
+`credence_register(content=..., session_id=session_id, source_type="vendor_claim", source_url="https://...")`
+This hint is shown when the gate fires so the user knows exactly where to look.
+
 ---
 
 ### On Every User Message — autoverify
@@ -72,7 +76,7 @@ credence_gate(
 )
 ```
 
-- If `proceed == False`: STOP. Show the user the `blocked_by` constraints. Ask them to verify those values first. Do not proceed with the write.
+- If `proceed == False`: STOP. For each constraint in `blocked_by`, show the user: the `content`, and the `how_to_verify` hint. Ask them to verify those values first, then call `credence_verify`. Do not proceed with the write.
 - If `proceed == True`: continue.
 
 ---

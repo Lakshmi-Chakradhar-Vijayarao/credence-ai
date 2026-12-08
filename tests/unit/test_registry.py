@@ -228,3 +228,22 @@ def test_list_uncertain_latency_under_5ms(reg):
     elapsed_ms = (time.perf_counter() - t0) * 1000
     per_op_ms = elapsed_ms / N
     assert per_op_ms < 5.0, f"list_uncertain too slow: {per_op_ms:.2f}ms"
+
+
+# ── R11: source_url stored and retrieved ─────────────────────────────────────
+
+def test_source_url_stored_and_retrieved(reg):
+    cid = reg.register(
+        content="Stripe rate limit is 100 req/s",
+        session_id="s1",
+        source_url="https://stripe.com/docs/rate-limits",
+    )
+    constraints = reg.list_uncertain("s1")
+    assert len(constraints) == 1
+    assert constraints[0]["source_url"] == "https://stripe.com/docs/rate-limits"
+
+
+def test_source_url_defaults_to_none(reg):
+    cid = reg.register(content="roughly 500ms timeout", session_id="s2")
+    constraints = reg.list_uncertain("s2")
+    assert constraints[0]["source_url"] is None

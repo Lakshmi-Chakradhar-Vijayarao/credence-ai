@@ -132,6 +132,10 @@ class CredenceRegistry:
             self._conn.execute(
                 "ALTER TABLE constraints ADD COLUMN verified_evidence TEXT"
             )
+        if "source_url" not in cols:
+            self._conn.execute(
+                "ALTER TABLE constraints ADD COLUMN source_url TEXT"
+            )
         # Create project index if it doesn't exist
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_project ON constraints(project_id)"
@@ -199,6 +203,7 @@ class CredenceRegistry:
         source:           str   = SOURCE_USER_STATED,
         ttl_turns:        Optional[int] = None,
         constraint_type:  str   = "observation",
+        source_url:       Optional[str] = None,
     ) -> str:
         """
         Register an uncertain constraint. Returns constraint_id (12-char hash).
@@ -237,11 +242,11 @@ class CredenceRegistry:
                 INSERT OR IGNORE INTO constraints
                   (constraint_id, content, session_id, j_score, zone,
                    verified, verified_value, registered_at_turn, source, expires_at,
-                   created_at, updated_at, constraint_type)
-                VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?)
+                   created_at, updated_at, constraint_type, source_url)
+                VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (cid, content, session_id, round(j_score, 4), zone,
-                 turn_idx, source, expires_at, now, now, ctype),
+                 turn_idx, source, expires_at, now, now, ctype, source_url),
             )
             self._conn.commit()
             if cursor.rowcount > 0:
@@ -1085,6 +1090,7 @@ class CredenceRegistry:
             "created_at":         row["created_at"],
             "updated_at":         row["updated_at"],
             "constraint_type":    row["constraint_type"] if "constraint_type" in keys else "observation",
+            "source_url":         row["source_url"]       if "source_url"       in keys else None,
         }
 
     @staticmethod

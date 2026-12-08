@@ -294,6 +294,52 @@ def _detect_session_type(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Verification hints
+# ---------------------------------------------------------------------------
+
+_VENDOR_URLS: dict[str, str] = {
+    "stripe":     "stripe.com/docs",
+    "openai":     "platform.openai.com/docs",
+    "anthropic":  "docs.anthropic.com",
+    "aws":        "docs.aws.amazon.com",
+    "azure":      "learn.microsoft.com/azure",
+    "gcp":        "cloud.google.com/docs",
+    "google":     "cloud.google.com/docs",
+    "github":     "docs.github.com",
+    "twilio":     "twilio.com/docs",
+    "sendgrid":   "docs.sendgrid.com",
+    "redis":      "redis.io/docs",
+    "postgres":   "postgresql.org/docs",
+    "mongodb":    "mongodb.com/docs",
+    "pinecone":   "docs.pinecone.io",
+    "huggingface": "huggingface.co/docs",
+}
+
+_HINT_BY_TYPE: dict[str, str] = {
+    "vendor_claim":  "Check the vendor's official documentation or API reference",
+    "config":        "Check your .env file, config file, or service dashboard",
+    "user_estimate": "Measure directly or check the authoritative specification",
+    "estimate":      "Measure directly or check the authoritative specification",
+    "assumption":    "Test empirically or find documentation that confirms this",
+    "observation":   "Re-run the measurement or check the logs",
+    "compliance":    "Check the relevant standard, regulation, or compliance documentation",
+    "performance":   "Run a benchmark or check the service's SLA documentation",
+}
+
+
+def _verification_hint(source_type: str, content: str, source_url: str = "") -> str:
+    """Return a one-line hint for where to verify a constraint."""
+    if source_url:
+        return f"Check {source_url}"
+    if source_type == "vendor_claim":
+        content_lower = content.lower()
+        for vendor, url in _VENDOR_URLS.items():
+            if vendor in content_lower:
+                return f"Check {url}"
+    return _HINT_BY_TYPE.get(source_type, "Find the authoritative source and verify this value directly")
+
+
+# ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
 
@@ -304,6 +350,7 @@ if _FASTMCP_AVAILABLE:
         content:     str,
         session_id:  str,
         source_type: str = "observation",
+        source_url:  str = "",
     ) -> dict:
         """
         Register an uncertain constraint in the epistemic registry.
@@ -324,9 +371,12 @@ if _FASTMCP_AVAILABLE:
             content:     The uncertain claim text (exact quote preferred).
             session_id:  Session identifier.
             source_type: Epistemic origin (see above). Default "observation".
+        source_url:  Optional URL or doc reference where this value can be verified.
+                     Examples: "https://stripe.com/docs/api/tokens", "see config.yaml §rate_limit".
+                     Stored and shown when the gate blocks, so the user knows where to look.
 
         Returns:
-            constraint_id, status, content, source_type
+            constraint_id, status, content, source_type, how_to_verify
         """
         _TYPE_MAP = {"user_estimate": "estimate", "inference": "assumption"}
         registry_type = _TYPE_MAP.get(source_type, source_type)
@@ -341,17 +391,20 @@ if _FASTMCP_AVAILABLE:
             j_score         = 0.0,   # unknown = unverified, no confidence scoring
             zone            = "LOW",
             constraint_type = registry_type,
+            source_url      = source_url or None,
         )
+        hint = _verification_hint(source_type, content, source_url)
         return {
-            "constraint_id": cid,
-            "status":        "registered",
-            "content":       content,
-            "session_id":    session_id,
-            "source_type":   source_type,
+            "constraint_id":  cid,
+            "status":         "registered",
+            "content":        content,
+            "session_id":     session_id,
+            "source_type":    source_type,
+            "how_to_verify":  hint,
             "message": (
                 f"Registered as UNVERIFIED [{source_type}] (id={cid}). "
-                f"Call credence_verify('{cid}', <confirmed_value>, '{session_id}') "
-                "when the user confirms this value."
+                f"To verify: {hint}  "
+                f"Then call credence_verify('{cid}', <confirmed_value>, '{session_id}')."
             ),
         }
 
@@ -466,13 +519,22 @@ if _FASTMCP_AVAILABLE:
             overlap  = action_tokens & c_tokens
             if len(overlap) >= 2:
                 c["overlap_terms"] = list(overlap)[:6]
+                c["how_to_verify"] = _verification_hint(
+                    c.get("constraint_type", "observation"),
+                    c["content"],
+                    c.get("source_url") or "",
+                )
                 blocking.append(c)
 
         if blocking:
             cids = ", ".join(c["constraint_id"] for c in blocking)
+            hints = "; ".join(
+                f"{c['constraint_id']}: {c['how_to_verify']}" for c in blocking
+            )
             recommendation = (
                 f"BLOCK — {len(blocking)} unverified constraint(s) may affect this action. "
-                f"Verify first (IDs: {cids})."
+                f"Verify first (IDs: {cids}). "
+                f"How to verify — {hints}."
             )
         else:
             recommendation = (
