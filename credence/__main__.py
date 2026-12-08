@@ -287,6 +287,284 @@ def run_stats() -> None:
     _hr("═")
 
 
+def run_inspect(repo_path: str, verbose: bool = False) -> None:
+    """credence inspect [--verbose] [PATH]
+    Show what changed, what test artifacts exist, and evidence freshness.
+    """
+    from credence.inspect import inspect_repo, find_evidence
+
+    state = inspect_repo(repo_path)
+    evidence = find_evidence(repo_path, state.changed_files)
+
+    _hr("═")
+    print("  Credence Inspect")
+    _hr()
+
+    # Git state
+    if state.single_commit:
+        print(f"  Repo:    {repo_path}  (single-commit — no diff available)")
+    elif state.head_sha:
+        short = state.head_sha[:7]
+        parent = state.parent_sha[:7] if state.parent_sha else "—"
+        print(f"  Repo:    {repo_path}")
+        print(f"  HEAD:    {short}  parent: {parent}")
+
+    staged = [f for f in state.changed_files if f.staged]
+    unstaged = [f for f in state.changed_files if not f.staged]
+    print(f"  Changes: {len(staged)} staged, {len(unstaged)} unstaged/untracked")
+
+    if state.changed_files and verbose:
+        print()
+        print("  Changed files:")
+        for f in state.changed_files[:20]:
+            tag = "staged" if f.staged else f.status
+            print(f"    {tag:10s}  {f.path}")
+        if len(state.changed_files) > 20:
+            print(f"    ... and {len(state.changed_files) - 20} more")
+
+    # Test artifacts
+    print()
+    if evidence.test_artifacts:
+        print(f"  Test artifacts ({len(evidence.test_artifacts)}):")
+        for ta in evidence.test_artifacts:
+            freshness = ""
+            if ta.is_fresh is True:
+                freshness = "  [fresh]"
+            elif ta.is_fresh is False:
+                freshness = "  [STALE — from older commit]"
+            status = "PASS" if ta.failed == 0 and ta.errors == 0 else f"FAIL ({ta.failed} failed, {ta.errors} errors)"
+            print(f"    {status:30s}  {ta.passed} passed  {ta.path}{freshness}")
+    else:
+        print("  Test artifacts: none found")
+
+    # Config files
+    if evidence.config_files:
+        print()
+        print(f"  Config files ({len(evidence.config_files)}):")
+        for cf in evidence.config_files:
+            n_vals = len(cf.numeric_values)
+            print(f"    {cf.path}  ({n_vals} numeric value{'s' if n_vals != 1 else ''})")
+            if verbose and cf.numeric_values:
+                for k, v in list(cf.numeric_values.items())[:5]:
+                    print(f"      {k}: {v}")
+
+    # Lockfile changes
+    if evidence.lockfile_changes:
+        print()
+        print(f"  Lockfile changes ({len(evidence.lockfile_changes)}):")
+        for lc in evidence.lockfile_changes:
+            print(f"    {lc.path}  +{len(lc.added)} added, -{len(lc.removed)} removed, ~{len(lc.changed)} changed")
+
+    _hr("═")
+
+
+def run_verify(repo_path: str, claims_text: str | None = None, verbose: bool = False) -> None:
+    """credence verify [--claims TEXT]
+    Verify agent claims against repo evidence. If no claims text given, run
+    all saved requirements instead.
+    """
+    from credence.inspect import inspect_repo, find_evidence
+    from credence.verifier import extract_claims, verify_claims, verify_requirements
+    from credence.requirements import load_requirements
+
+    state = inspect_repo(repo_path)
+    evidence = find_evidence(repo_path, state.changed_files)
+
+    _hr("═")
+    print("  Credence Verify")
+    _hr()
+
+    if claims_text:
+        claims = extract_claims(claims_text)
+        if not claims:
+            print("  No verifiable claims found in the provided text.")
+            _hr("═")
+            return
+        print(f"  Extracted {len(claims)} claim(s) from text:")
+        results = verify_claims(claims, evidence, state)
+    else:
+        reqs = load_requirements(repo_path)
+        if not reqs:
+            print("  No saved requirements. Add one with: credence remember")
+            _hr("═")
+            return
+        print(f"  Checking {len(reqs)} saved requirement(s):")
+        results = verify_requirements(reqs, evidence, state)
+
+    print()
+    # Group by status
+    from credence.verifier import VerificationStatus
+    contradicted = [r for r in results if r.status == VerificationStatus.CONTRADICTED]
+    stale = [r for r in results if r.status == VerificationStatus.STALE]
+    unverified = [r for r in results if r.status == VerificationStatus.UNVERIFIED]
+    verified = [r for r in results if r.status == VerificationStatus.VERIFIED]
+    na = [r for r in results if r.status == VerificationStatus.NOT_APPLICABLE]
+
+    # Always print contradicted
+    if contradicted:
+        print(f"  CONTRADICTED ({len(contradicted)}):")
+        for r in contradicted:
+            print(f"    ✗  {r.claim_text}")
+            print(f"       {r.evidence_detail}")
+            if r.evidence_path:
+                print(f"       evidence: {r.evidence_path}")
+
+    if stale:
+        print(f"  STALE ({len(stale)}) — evidence is from an older commit:")
+        for r in stale:
+            print(f"    ⚠  {r.claim_text}")
+            if verbose:
+                print(f"       {r.evidence_detail}")
+
+    if unverified:
+        print(f"  UNVERIFIED ({len(unverified)}) — no matching evidence found:")
+        for r in unverified:
+            print(f"    ?  {r.claim_text}")
+            if verbose:
+                print(f"       {r.evidence_detail}")
+
+    if verified:
+        print(f"  VERIFIED ({len(verified)}):")
+        for r in verified:
+            ev_path = f"  [{r.evidence_path}]" if r.evidence_path else ""
+            print(f"    ✓  {r.claim_text}{ev_path}")
+
+    if na:
+        print(f"  NOT APPLICABLE ({len(na)})")
+
+    print()
+    total = len(results)
+    ok = len(verified)
+    bad = len(contradicted)
+    _hr()
+    if bad:
+        print(f"  {bad}/{total} CONTRADICTED — agent claims conflict with evidence.")
+    elif total == ok:
+        print(f"  All {total} claim(s) VERIFIED. Ready to ship.")
+    else:
+        print(f"  {ok}/{total} verified. {len(unverified)} unverified, {len(stale)} stale.")
+    _hr("═")
+
+
+def run_remember(repo_path: str, args: list[str]) -> None:
+    """credence remember <check_type> [options]
+    Save a project requirement. These are verified on every future run.
+
+    Examples:
+      credence remember numeric_max --file config.yaml --key timeout --max 30
+      credence remember numeric_exact --file .env --key MAX_RETRIES --value 3
+      credence remember file_absent --file .env
+      credence remember dependency_absent --package openssl
+      credence remember dependency_present --package httpx
+      credence remember file_exists --file src/auth.py
+    """
+    if not args:
+        print("Usage: credence remember <check_type> [options]")
+        print()
+        print("  check_type: numeric_max | numeric_min | numeric_exact |")
+        print("              file_exists | file_absent |")
+        print("              dependency_absent | dependency_present")
+        print()
+        print("  Options (use -- prefix):")
+        print("    --file FILE      config file or required file path")
+        print("    --key KEY        config key name (for numeric checks)")
+        print("    --max MAX        maximum allowed value")
+        print("    --min MIN        minimum required value")
+        print("    --value VALUE    exact required value")
+        print("    --package PKG    package name (for dependency checks)")
+        print("    --text TEXT      human-readable description (optional)")
+        return
+
+    check_type = args[0]
+    # Parse --key value pairs
+    opts: dict[str, str] = {}
+    i = 1
+    while i < len(args):
+        if args[i].startswith("--") and i + 1 < len(args):
+            key = args[i][2:]
+            opts[key] = args[i + 1]
+            i += 2
+        else:
+            i += 1
+
+    req: dict = {"check_type": check_type}
+    for k in ("file", "key", "package", "text", "max", "min", "value"):
+        if k in opts:
+            req[k] = opts[k]
+
+    # Rename --max/--min to match schema field names
+    if "max" in req:
+        req["maximum"] = float(req.pop("max"))
+    if "min" in req:
+        req["minimum"] = float(req.pop("min"))
+    if "value" in req and check_type == "numeric_exact":
+        req["value"] = req["value"]  # keep as string; check_requirement converts
+
+    # Build auto-text if not provided
+    if "text" not in req:
+        if check_type == "numeric_max" and "key" in req:
+            req["text"] = f"{req['key']} must not exceed {req.get('maximum')}"
+        elif check_type == "numeric_min" and "key" in req:
+            req["text"] = f"{req['key']} must be at least {req.get('minimum')}"
+        elif check_type == "numeric_exact" and "key" in req:
+            req["text"] = f"{req['key']} must equal {req.get('value')}"
+        elif check_type == "file_exists" and "file" in req:
+            req["text"] = f"File {req['file']} must exist"
+        elif check_type == "file_absent" and "file" in req:
+            req["text"] = f"File {req['file']} must not exist"
+        elif check_type == "dependency_absent" and "package" in req:
+            req["text"] = f"Package {req['package']} must not be a dependency"
+        elif check_type == "dependency_present" and "package" in req:
+            req["text"] = f"Package {req['package']} must be a dependency"
+        else:
+            req["text"] = f"{check_type} requirement"
+
+    from credence.requirements import save_requirement
+    try:
+        req_id = save_requirement(repo_path, req)
+        print(f"  Saved requirement: {req['text']}")
+        print(f"  ID: {req_id}")
+        print(f"  Stored in: {os.path.join(repo_path, '.credence/requirements.json')}")
+    except ValueError as e:
+        print(f"  Error: {e}")
+        sys.exit(1)
+
+
+def run_status(repo_path: str, verbose: bool = False) -> None:
+    """credence status
+    Full epistemic status: saved requirements + regression detection.
+    """
+    from credence.inspect import inspect_repo, find_evidence
+    from credence.regression import regression_report, print_regression_report
+    from credence.requirements import load_requirements
+
+    reqs = load_requirements(repo_path)
+
+    _hr("═")
+    print("  Credence Status")
+    _hr()
+
+    if not reqs:
+        print("  No saved requirements.")
+        print()
+        print("  Save requirements with:")
+        print("    credence remember numeric_max --file config.yaml --key timeout --max 30")
+        print("    credence remember file_absent --file .env")
+        print("    credence remember dependency_absent --package openssl")
+        _hr("═")
+        return
+
+    state = inspect_repo(repo_path)
+    evidence = find_evidence(repo_path, state.changed_files)
+    report = regression_report(repo_path, evidence, state)
+    print_regression_report(report, verbose=verbose)
+
+    if report.has_violations:
+        print()
+        print("  Run `credence verify` for full details.")
+    _hr("═")
+
+
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] == "demo":
@@ -302,15 +580,56 @@ def main() -> None:
         run_feedback(tag)
     elif args[0] == "stats":
         run_stats()
+    elif args[0] == "inspect":
+        rest = args[1:]
+        verbose = "--verbose" in rest or "-v" in rest
+        rest = [a for a in rest if a not in ("--verbose", "-v")]
+        repo_path = rest[0] if rest else os.getcwd()
+        run_inspect(repo_path, verbose=verbose)
+    elif args[0] == "verify":
+        rest = args[1:]
+        verbose = "--verbose" in rest or "-v" in rest
+        rest = [a for a in rest if a not in ("--verbose", "-v")]
+        claims_text = None
+        if "--claims" in rest:
+            idx = rest.index("--claims")
+            if idx + 1 < len(rest):
+                claims_text = rest[idx + 1]
+                # Could be a file path or inline text
+                if os.path.isfile(claims_text):
+                    with open(claims_text) as f:
+                        claims_text = f.read()
+        path_args = [a for a in rest if not a.startswith("--")]
+        repo_path = path_args[0] if path_args else os.getcwd()
+        run_verify(repo_path, claims_text=claims_text, verbose=verbose)
+    elif args[0] == "remember":
+        repo_path = os.getcwd()
+        run_remember(repo_path, args[1:])
+    elif args[0] == "status":
+        rest = args[1:]
+        verbose = "--verbose" in rest or "-v" in rest
+        rest = [a for a in rest if a not in ("--verbose", "-v")]
+        repo_path = rest[0] if rest else os.getcwd()
+        run_status(repo_path, verbose=verbose)
     else:
-        print("Usage: credence [demo|server|feedback|stats|--version]")
-        print("       credence demo         — run 30-second smoke test (no API key needed)")
-        print("       credence server       — start MCP server")
-        print("       credence --version    — print installed version")
-        print("       credence feedback 1   — last gate block was correct (true positive)")
-        print("       credence feedback 2   — last gate block was noise (false positive)")
-        print("       credence feedback 3   — skip / unsure")
-        print("       credence stats        — show false positive rate from real usage")
+        print("Usage: credence <command> [options]")
+        print()
+        print("  demo                        — 30-second smoke test (no API key needed)")
+        print("  server                      — start MCP server")
+        print("  inspect [PATH] [-v]         — show changed files, test artifacts, evidence")
+        print("  verify [PATH] [--claims F]  — verify agent claims against repo evidence")
+        print("  remember <check_type> ...   — save a project requirement")
+        print("  status [PATH] [-v]          — check all saved requirements (regression)")
+        print("  feedback 1|2|3              — tag last gate block as TP / FP / skip")
+        print("  stats                       — false positive rate from real usage")
+        print("  --version                   — print installed version")
+        print()
+        print("  Examples:")
+        print("    credence inspect --verbose")
+        print("    credence verify --claims 'all 48 tests passed, timeout set to 30s'")
+        print("    credence remember numeric_max --file config.yaml --key timeout --max 30")
+        print("    credence remember file_absent --file .env")
+        print("    credence status")
         sys.exit(1)
 
 
