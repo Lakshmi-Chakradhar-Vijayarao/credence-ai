@@ -5,7 +5,7 @@ Tracks uncertain values from conversation and blocks writes until verified.
 Works with any coding agent. Zero API key required.
 
 Primary interface — MCP server:
-    pip install "credence-guard[mcp]"
+    pip install credence-guard
     credence-server              # starts the MCP server
 
 Zero-API Python interface:

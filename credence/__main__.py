@@ -197,7 +197,7 @@ class StripeClient:
         print("  Every value that flows from conversation into code")
         print("  is tracked and must be verified before it ships.")
         print()
-        print('  Install:  pip install "credence-guard[mcp]"')
+        print('  Install:  pip install credence-guard')
         print("  Docs:     github.com/Lakshmi-Chakradhar-Vijayarao/credence-ai")
         _hr("═")
 

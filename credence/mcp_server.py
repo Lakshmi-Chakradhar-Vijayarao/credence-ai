@@ -32,7 +32,7 @@ Resources (passive, epistemic:// URI scheme):
     epistemic://session/{session_id}/constraint/{id}    — single constraint + trajectory
 
 Install:
-    pip install "credence-guard[mcp]"
+    pip install credence-guard
     credence-server
 
 No ANTHROPIC_API_KEY or any other key needed.
@@ -1409,6 +1409,6 @@ if _FASTMCP_AVAILABLE:
 
 def main():
     if not _FASTMCP_AVAILABLE:
-        print("fastmcp not installed. Run: pip install 'credence-ai[mcp]'")
+        print("fastmcp not installed. Run: pip install credence-guard")
         return
     mcp.run()

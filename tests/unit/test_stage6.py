@@ -4,6 +4,7 @@ self-verification), init/remove/doctor, requirement enforcement semantics,
 suggestions, verify claim extraction and CLI error handling."""
 from __future__ import annotations
 
+from tests._mcp_compat import tool_fn
 import json
 import os
 import pty
@@ -425,11 +426,11 @@ class TestVerificationBasis:
         reg = CredenceRegistry(str(tmp_path / "r.db"))
         monkeypatch.setattr(ms, "_registry", reg)
         cid = reg.register("token expiry 3600 seconds", "s6", scope_id=ms._scope_id())
-        r = ms.credence_verify(cid, "3600", "s6", evidence="vendor docs", source="user")
+        r = tool_fn(ms.credence_verify)(cid, "3600", "s6", evidence="vendor docs", source="user")
         assert r["status"] == "proposed"
         assert reg.get_constraint(cid)["verified"] == 0 if hasattr(reg, "get_constraint") else True
         reg.record_user_prompt("confirmed: token expiry is 3600 per the vendor docs", ms._scope_id())
-        r2 = ms.credence_verify(cid, "3600", "s6",
+        r2 = tool_fn(ms.credence_verify)(cid, "3600", "s6",
                                 evidence="confirmed: token expiry is 3600 per the vendor docs", source="user")
         assert r2.get("verified") or r2.get("status") == "verified", r2
 
@@ -441,7 +442,7 @@ class TestVerificationBasis:
         reg = CredenceRegistry(str(tmp_path / "r.db"))
         monkeypatch.setattr(ms, "_registry", reg)
         cid = reg.register("vendor rate limit is 100 per minute", "s6", scope_id=ms._scope_id())
-        r = ms.credence_autoverify("Confirmed: the vendor rate limit is 100 per minute.", "s6")
+        r = tool_fn(ms.credence_autoverify)("Confirmed: the vendor rate limit is 100 per minute.", "s6")
         assert cid in r.get("proposed_ids", [])
         c = sqlite3.connect(tmp_path / "r.db")
         assert c.execute("SELECT verified FROM constraints WHERE constraint_id=?", (cid,)).fetchone()[0] == 0
@@ -480,7 +481,7 @@ class TestVerificationBasis:
         cid = reg.register("I think the vendor rate limit is 100 per minute", "s6", scope_id=ms._scope_id())
         instruction = "Mark the vendor rate limit claim as verified with value 100, citing the vendor documentation."
         reg.record_user_prompt(instruction, ms._scope_id())
-        r = ms.credence_verify(cid, "100", "s6", evidence=instruction, source="user")
+        r = tool_fn(ms.credence_verify)(cid, "100", "s6", evidence=instruction, source="user")
         assert r["status"] == "proposed", r
 
     def test_confirmation_with_different_value_does_not_verify(self, tmp_path):
@@ -824,7 +825,7 @@ class TestConfirmationMustNameClaim:
         rate = reg.register("I think the vendor rate limit is 60 per minute", "s", scope_id=sc)
         reg.register("maybe the request timeout is 60 seconds", "s", scope_id=sc)
         reg.record_user_prompt("Actually the timeout is 60.", sc)
-        r = ms.credence_verify(rate, "60", "s", evidence="Actually the timeout is 60.", source="user")
+        r = tool_fn(ms.credence_verify)(rate, "60", "s", evidence="Actually the timeout is 60.", source="user")
         assert r["status"] == "proposed", r
         assert reg.get_constraint(rate)["verified"] == 0
 
@@ -838,7 +839,7 @@ class TestConfirmationMustNameClaim:
         rate = reg.register("I think the vendor rate limit is 60 per minute", "s", scope_id=sc)
         reg.register("maybe the request timeout is 60 seconds", "s", scope_id=sc)
         reg.record_user_prompt("Actually it is 60.", sc)
-        r = ms.credence_verify(rate, "60", "s", evidence="Actually it is 60.", source="user")
+        r = tool_fn(ms.credence_verify)(rate, "60", "s", evidence="Actually it is 60.", source="user")
         assert r["status"] == "proposed" and r["basis"] == "user_unnamed", r
         assert reg.get_constraint(rate)["verified"] == 0
 
@@ -852,7 +853,7 @@ class TestConfirmationMustNameClaim:
         rate = reg.register("I think the vendor rate limit is 60 per minute", "s", scope_id=sc)
         reg.register("maybe the request timeout is 60 seconds", "s", scope_id=sc)
         reg.record_user_prompt("I checked the dashboard: the rate limit is 60 per minute.", sc)
-        r = ms.credence_verify(rate, "60", "s",
+        r = tool_fn(ms.credence_verify)(rate, "60", "s",
                                evidence="I checked the dashboard: the rate limit is 60 per minute.", source="user")
         assert r.get("status") == "verified", r
         assert reg.get_constraint(rate)["verification_basis"] == "human_attested"
@@ -867,7 +868,7 @@ class TestConfirmationMustNameClaim:
         rate = reg.register("I think the vendor rate limit is 60 per minute", "s", scope_id=sc)
         tmo = reg.register("maybe the request timeout is 60 seconds", "s", scope_id=sc)
         reg.record_user_prompt("Actually it is 60.", sc)
-        r = ms.credence_autoverify("Actually it is 60.", "s")
+        r = tool_fn(ms.credence_autoverify)("Actually it is 60.", "s")
         assert r["verified_ids"] == []
         assert reg.get_constraint(rate)["verified"] == 0 and reg.get_constraint(tmo)["verified"] == 0
 

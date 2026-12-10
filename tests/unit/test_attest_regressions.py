@@ -3,6 +3,7 @@
 Confirmation phrases were matched as substrings, so "limit is" contained "it is"
 and "unverified" contained "verified". And the sentence that registered a claim
 could also confirm it."""
+from tests._mcp_compat import tool_fn
 import pytest
 
 from credence.attest import classify_confirmation, has_confirmation, is_confirmation_statement
@@ -76,11 +77,11 @@ def test_prompt_before_claim_cannot_attest(tmp_path, monkeypatch):
     original = "Stripe says the rate limit is actually 100 requests per minute."
     reg.record_user_prompt(original, "scope-t")
     cid = reg.register("rate limit is 100 requests per minute", "s1")
-    out = ms.credence_verify(cid, "100", "s1", evidence=original)
+    out = tool_fn(ms.credence_verify)(cid, "100", "s1", evidence=original)
     assert out.get("status") != "verified"
     assert not reg.get_constraint(cid)["verified"]
     # A later confirmation typed by the user does verify it.
     later = "I checked, the rate limit is 100 requests per minute."
     reg.record_user_prompt(later, "scope-t")
-    out = ms.credence_verify(cid, "100", "s1", evidence=later)
+    out = tool_fn(ms.credence_verify)(cid, "100", "s1", evidence=later)
     assert out.get("status") == "verified"

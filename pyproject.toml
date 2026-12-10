@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "credence-guard"
 version = "1.2.5"
 description = "Credence — epistemic enforcement layer that prevents LLMs from forgetting what they didn't know"
 readme = "README.md"
-license = {file = "LICENSE"}
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [
     { name = "Lakshmi-Chakradhar-Vijayarao", email = "vijayarao.l@northeastern.edu" }
@@ -25,7 +26,6 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
-    "License :: OSI Approved :: Apache Software License",
 ]
 dependencies = [
     "fastmcp>=1.0.0",
@@ -44,6 +44,7 @@ dev = [
     "pytest-asyncio>=0.23",
     "ruff>=0.4",
     "anthropic>=0.40.0",
+    "requests",
 ]
 
 [project.scripts]

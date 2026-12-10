@@ -6,6 +6,7 @@ changed on purpose, the migrated check asserts the current contract and says so.
 Inventory: research/audit/STRESS_SUITE_INVENTORY_2026-12-09.md.
 """
 
+from tests._mcp_compat import tool_fn
 import threading
 import time
 
@@ -63,73 +64,73 @@ def test_st5_persistence(tmp_path):
 # ST-3-E/F/I — empty, unicode and very long input do not crash registration.
 def test_st3_boundary_inputs(repo_cwd):
     sid = "st3"
-    ms.credence_reset(sid)
-    assert "constraint_id" in ms.credence_register("おそらく rate limit は 50 req/min です", sid)
-    assert "constraint_id" in ms.credence_register("The rate limit is 50 requests per minute. " * 250, sid)
+    tool_fn(ms.credence_reset)(sid)
+    assert "constraint_id" in tool_fn(ms.credence_register)("おそらく rate limit は 50 req/min です", sid)
+    assert "constraint_id" in tool_fn(ms.credence_register)("The rate limit is 50 requests per minute. " * 250, sid)
     t0 = time.perf_counter()
-    ms.credence_autoverify("The rate limit is 50 requests per minute. " * 250, sid)
+    tool_fn(ms.credence_autoverify)("The rate limit is 50 requests per minute. " * 250, sid)
     assert (time.perf_counter() - t0) < 2.0
 
 
 # ST-7-B/C/D — degenerate inputs return valid results.
 def test_st7_degenerate_inputs(repo_cwd):
     for a, b in (("", ""), ("   ", "\n\t")):
-        r = ms.credence_diff(a, b)
+        r = tool_fn(ms.credence_diff)(a, b)
         assert r["contradiction_count"] == 0 and r["etp_version"] == "1.0"
-    assert ms.credence_scan_ghosts("no-such-session").get("ghost_count", 0) == 0
+    assert tool_fn(ms.credence_scan_ghosts)("no-such-session").get("ghost_count", 0) == 0
 
 
 # ST-14-A/B/C/F — credence_diff. ST-14-C was failing on the current code:
 # a value present in one text only was counted as a contradiction.
 def test_st14_diff(repo_cwd):
-    assert ms.credence_diff("Rate limit is 50 req/min.", "Rate limit is 100 req/min.")["contradiction_count"] >= 1
-    assert ms.credence_diff("Rate limit is 50 req/min.", "Rate limit is 50 req/min.")["contradiction_count"] == 0
-    one_sided = ms.credence_diff("Rate limit is 50 req/min.", "The API has some rate limiting in place.")
+    assert tool_fn(ms.credence_diff)("Rate limit is 50 req/min.", "Rate limit is 100 req/min.")["contradiction_count"] >= 1
+    assert tool_fn(ms.credence_diff)("Rate limit is 50 req/min.", "Rate limit is 50 req/min.")["contradiction_count"] == 0
+    one_sided = tool_fn(ms.credence_diff)("Rate limit is 50 req/min.", "The API has some rate limiting in place.")
     assert one_sided["contradiction_count"] == 0 and one_sided["unmatched"]
-    assert ms.credence_diff("hello 50 world", "hello 100 world")["etp_version"] == "1.0"
+    assert tool_fn(ms.credence_diff)("hello 50 world", "hello 100 world")["etp_version"] == "1.0"
 
 
 # ST-2 — full lifecycle, current contract.
 def test_st2_lifecycle(repo_cwd):
     sid, new_sid, proj = "st2_sid", "st2_new", "st2_proj"
     for s in (sid, new_sid):
-        ms.credence_reset(s)
-    c1 = ms.credence_register("rate limit is maybe 50 req/min", sid, source_type="vendor_claim")
-    c2 = ms.credence_register("token expiry approximately 3600 seconds", sid)
+        tool_fn(ms.credence_reset)(s)
+    c1 = tool_fn(ms.credence_register)("rate limit is maybe 50 req/min", sid, source_type="vendor_claim")
+    c2 = tool_fn(ms.credence_register)("token expiry approximately 3600 seconds", sid)
     assert "constraint_id" in c1 and "constraint_id" in c2                         # ST-2-A
-    gate = ms.credence_gate("write_file", "write config with rate_limit=50 req/min", sid)
+    gate = tool_fn(ms.credence_gate)("write_file", "write config with rate_limit=50 req/min", sid)
     # ST-2-D, contract changed: registry overlap is WARN-only (VERIFICATION_CONTRACT §4).
     assert gate["proceed"] is True and gate["warnings"]
-    scan = ms.credence_scan("```python\nRATE_LIMIT = 50\n```", sid, 0)
+    scan = tool_fn(ms.credence_scan)("```python\nRATE_LIMIT = 50\n```", sid, 0)
     assert "CREDENCE[" in scan["annotated_output"]                                  # ST-2-E
-    assert ms.credence_diff("limit 50 per min", "limit 100 per min")["contradiction_count"] >= 1  # ST-2-F
+    assert tool_fn(ms.credence_diff)("limit 50 per min", "limit 100 per min")["contradiction_count"] >= 1  # ST-2-F
     # ST-2-G / ST-2-J, contract changed: agent-supplied evidence is only proposed.
-    v = ms.credence_verify(c1["constraint_id"], "confirmed: 50 req/min per vendor dashboard", sid)
+    v = tool_fn(ms.credence_verify)(c1["constraint_id"], "confirmed: 50 req/min per vendor dashboard", sid)
     assert v["status"] == "proposed"
-    assert any(c["constraint_id"] == c1["constraint_id"] for c in ms.credence_constraints(sid)["constraints"])
-    av = ms.credence_autoverify("Actually it's verified: 3600 seconds token expiry.", sid)
+    assert any(c["constraint_id"] == c1["constraint_id"] for c in tool_fn(ms.credence_constraints)(sid)["constraints"])
+    av = tool_fn(ms.credence_autoverify)("Actually it's verified: 3600 seconds token expiry.", sid)
     assert av["verified_count"] == 0
-    snap = ms.credence_memory_snapshot(sid, proj)
+    snap = tool_fn(ms.credence_memory_snapshot)(sid, proj)
     assert snap.get("saved_count", snap.get("snapshotted_count", 0)) >= 1          # ST-2-H
-    recall = ms.credence_memory_recall(proj, new_sid)
+    recall = tool_fn(ms.credence_memory_recall)(proj, new_sid)
     assert recall.get("injected_count", 0) >= 1                                     # ST-2-I
-    assert ms.credence_session_summary(sid)["unverified_count"] >= 1                # ST-2-K
-    assert ms.credence_audit(sid).get("constraint_count", 0) >= 1                   # ST-2-L
+    assert tool_fn(ms.credence_session_summary)(sid)["unverified_count"] >= 1                # ST-2-K
+    assert tool_fn(ms.credence_audit)(sid).get("constraint_count", 0) >= 1                   # ST-2-L
 
 
 # ST-16 — memory snapshot → recall → project status, idempotent snapshot.
 def test_st16_memory_round_trip(repo_cwd):
     a, b, proj = "mem_a", "mem_b", "mem_proj"
     for s in (a, b):
-        ms.credence_reset(s)
+        tool_fn(ms.credence_reset)(s)
     for i in range(3):
-        ms.credence_register(f"memory constraint {i} value {200 + i} probably", a)
-    snap = ms.credence_memory_snapshot(a, proj)
+        tool_fn(ms.credence_register)(f"memory constraint {i} value {200 + i} probably", a)
+    snap = tool_fn(ms.credence_memory_snapshot)(a, proj)
     assert snap.get("saved_count", snap.get("snapshotted_count", 0)) == 3
-    recall = ms.credence_memory_recall(proj, b)
+    recall = tool_fn(ms.credence_memory_recall)(proj, b)
     assert recall.get("injected_count", 0) == 3 and len(recall.get("system_block", "")) > 10
-    assert ms.credence_constraints(b)["count"] >= 3
-    ps = ms.credence_project_status(proj)
+    assert tool_fn(ms.credence_constraints)(b)["count"] >= 3
+    ps = tool_fn(ms.credence_project_status)(proj)
     assert ps["epistemic_debt"] >= 3
-    ms.credence_memory_snapshot(a, proj)
-    assert ms.credence_project_status(proj)["total_constraints"] == ps["total_constraints"]
+    tool_fn(ms.credence_memory_snapshot)(a, proj)
+    assert tool_fn(ms.credence_project_status)(proj)["total_constraints"] == ps["total_constraints"]

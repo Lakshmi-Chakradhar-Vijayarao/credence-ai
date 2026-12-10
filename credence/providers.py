@@ -6,6 +6,10 @@ Provider-agnostic client factory.
 Exposes an Anthropic-compatible interface (client.messages.create)
 so eval scripts can swap providers with a single --provider flag.
 
+Internal evaluation helper, used by evals/ and the legacy test suite. It is
+not part of the supported package interface and needs `requests`, which only
+the `dev` extra installs (pip install "credence-guard[dev]").
+
 Supported providers:
     anthropic  — Anthropic API (ANTHROPIC_API_KEY)
     hf         — HuggingFace Inference router (HF_TOKEN)

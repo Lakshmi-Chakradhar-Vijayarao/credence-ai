@@ -57,6 +57,7 @@ ARGS, _unknown = parser.parse_known_args()
 
 # ── Imports ───────────────────────────────────────────────────────────────────
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from tests._mcp_compat import tool_fn
 
 from credence.registry import CredenceRegistry
 from credence.confidence_proxy import CredenceProxy
@@ -1877,6 +1878,7 @@ try:
         credence_constraints, credence_verify, credence_reset,
         credence_session_summary,
     )
+    (credence_register, credence_autoverify, credence_constraints, credence_verify, credence_reset, credence_session_summary,) = map(tool_fn, (credence_register, credence_autoverify, credence_constraints, credence_verify, credence_reset, credence_session_summary,))
     from credence.envelope import CredenceEnvelope
 
     _S27_SID = "s27_test_session"
@@ -1955,6 +1957,7 @@ try:
         credence_gate, credence_reset,
         _detect_session_type,
     )
+    (credence_audit, credence_scan, credence_gate, credence_reset,) = map(tool_fn, (credence_audit, credence_scan, credence_gate, credence_reset,))
     from credence.registry import CredenceRegistry
 
     _S28_SID = "s28_test_session"
@@ -2073,6 +2076,7 @@ try:
         credence_reset,
         credence_memory_snapshot,
     )
+    (credence_diff, credence_project_status, credence_register, credence_verify, credence_reset, credence_memory_snapshot,) = map(tool_fn, (credence_diff, credence_project_status, credence_register, credence_verify, credence_reset, credence_memory_snapshot,))
     from credence.envelope import CredenceEnvelope
 
     _S29_SID  = "s29_test_session"
@@ -2221,6 +2225,7 @@ try:
         credence_register,
         credence_reset,
     )
+    (credence_scan_ghosts, credence_marker_health, credence_bandit_status, credence_register, credence_reset,) = map(tool_fn, (credence_scan_ghosts, credence_marker_health, credence_bandit_status, credence_register, credence_reset,))
     from credence.registry import CredenceRegistry
 
     _S30_SID = "s30_test_session"

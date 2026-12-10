@@ -2,6 +2,7 @@
 (P1-6/P1-3), resolution semantics (P1-5) and hook degradation warnings (P1-4)."""
 from __future__ import annotations
 
+from tests._mcp_compat import tool_fn
 import json
 import os
 import sqlite3
@@ -150,7 +151,7 @@ class TestProjectScoping:
         reg.register("Alpha vendor says rate limit is 100 req/min", "sa",
                      constraint_type="vendor_claim", scope_id=resolve_scope_id(str(a)))
         monkeypatch.setattr(mcp_server, "_registry", reg)
-        recall = mcp_server.mcp._tool_manager._tools["credence_memory_recall"].fn
+        recall = tool_fn(mcp_server.credence_memory_recall)
         monkeypatch.chdir(b)
         assert "Alpha vendor" not in recall(project_id="p", new_session_id="n1")["knowledge_block"]
         monkeypatch.chdir(a)
@@ -298,7 +299,7 @@ class TestResolutionSemantics:
         from credence.registry import CredenceRegistry
         from credence import mcp_server
         monkeypatch.setattr(mcp_server, "_registry", CredenceRegistry(str(db)))
-        constraints = mcp_server.mcp._tool_manager._tools["credence_constraints"].fn(session_id="s1")
+        constraints = tool_fn(mcp_server.credence_constraints)(session_id="s1")
         dump = json.dumps(constraints)
         assert cid in dump
         for item in _iter_dicts(constraints):

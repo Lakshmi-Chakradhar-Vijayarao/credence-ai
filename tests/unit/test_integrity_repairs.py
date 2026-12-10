@@ -6,6 +6,7 @@ Hook and observer run as real subprocesses (Claude Code hook protocol); the
 sandbox from tests/conftest.py is inherited.
 """
 
+from tests._mcp_compat import tool_fn
 import hashlib
 import json
 import os
@@ -171,12 +172,12 @@ def test_mcp_gate_evaluator_failure(protected_repo, tmp_path, monkeypatch, regis
     monkeypatch.setattr(ev, "evaluate_proposed_content",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("injected")))
     monkeypatch.chdir(repo)
-    g = ms.credence_gate("Write", "edit config", "sid-x", file_path=cfg, proposed_content="timeout: 20\n")
+    g = tool_fn(ms.credence_gate)("Write", "edit config", "sid-x", file_path=cfg, proposed_content="timeout: 20\n")
     assert g["proceed"] is False and g["enforcement"]["state"] == "evaluation_failed"
 
     plain = _git_repo(tmp_path / "plain")
     monkeypatch.chdir(plain)
-    g = ms.credence_gate("Write", "edit config", "sid-x",
+    g = tool_fn(ms.credence_gate)("Write", "edit config", "sid-x",
                          file_path=os.path.join(plain, "c.yaml"), proposed_content="x: 1\n")
     assert g["proceed"] is True and g["enforcement"]["state"] == "evaluation_failed"
     assert any("evaluation failed" in w.get("content", "") for w in g["warnings"])
@@ -186,13 +187,13 @@ def test_mcp_gate_without_content_on_protected_file(protected_repo, monkeypatch,
     import credence.mcp_server as ms
     repo, cfg = protected_repo
     monkeypatch.chdir(repo)
-    g = ms.credence_gate("Edit", "change timeout", "sid-y", file_path=cfg)
+    g = tool_fn(ms.credence_gate)("Edit", "change timeout", "sid-y", file_path=cfg)
     assert g["proceed"] is False and g["blocked_by"][0]["verdict"] == "UNEVALUABLE"
-    g = ms.credence_gate("Bash", "sed -i s/20/60/ config.yaml", "sid-y")
+    g = tool_fn(ms.credence_gate)("Bash", "sed -i s/20/60/ config.yaml", "sid-y")
     assert g["proceed"] is False
-    g = ms.credence_gate("Bash", "run the unit tests", "sid-y")
+    g = tool_fn(ms.credence_gate)("Bash", "run the unit tests", "sid-y")
     assert g["proceed"] is True and g["enforcement"]["state"] == "not_evaluated"
-    g = ms.credence_gate("Write", "edit config", "sid-y", file_path=cfg, proposed_content="timeout: 60\n")
+    g = tool_fn(ms.credence_gate)("Write", "edit config", "sid-y", file_path=cfg, proposed_content="timeout: 60\n")
     assert g["proceed"] is False and g["enforcement"]["state"] == "evaluated"
 
 
@@ -204,10 +205,10 @@ def test_mcp_tools_see_hook_registered_claim(tmp_path, monkeypatch, registry_db)
     _observe("I think the cache TTL is 300 seconds.", repo, sid="cc-uuid-3")
     claude_md_sid = hashlib.md5(repo.encode()).hexdigest()[:8] + "_" + str(int(time.time()))
     monkeypatch.chdir(repo)
-    c = ms.credence_constraints(claude_md_sid)
+    c = tool_fn(ms.credence_constraints)(claude_md_sid)
     assert any("cache TTL" in x["content"] for x in c["constraints"])
     assert c["context"]["scope_id"]
-    g = ms.credence_gate("Write", "set cache ttl 300 seconds in config", claude_md_sid)
+    g = tool_fn(ms.credence_gate)("Write", "set cache ttl 300 seconds in config", claude_md_sid)
     assert g["unverified_count"] >= 1 and g["warnings"]
 
 
@@ -215,7 +216,7 @@ def test_hook_sees_mcp_registered_claim(tmp_path, monkeypatch, registry_db):
     import credence.mcp_server as ms
     repo = _git_repo(tmp_path / "repo")
     monkeypatch.chdir(repo)
-    ms.credence_register("I think the worker pool size is 48 threads.", "agent-sid-123",
+    tool_fn(ms.credence_register)("I think the worker pool size is 48 threads.", "agent-sid-123",
                          source_type="user_estimate")
     rc, out, _ = _hook("Write", {"file_path": os.path.join(repo, "w.py"),
                                  "content": "WORKER_POOL_SIZE = 48  # worker pool threads\n"},
@@ -228,7 +229,7 @@ def test_other_repository_claims_not_visible(tmp_path, monkeypatch, registry_db)
     a, b = _git_repo(tmp_path / "a"), _git_repo(tmp_path / "b")
     _observe("I think the queue depth is 777 messages.", a, sid="cc-a")
     monkeypatch.chdir(b)
-    assert not any("777" in x["content"] for x in ms.credence_constraints("anything")["constraints"])
+    assert not any("777" in x["content"] for x in tool_fn(ms.credence_constraints)("anything")["constraints"])
 
 
 # ── M4: mixed confirm + new claim ────────────────────────────────────────────
@@ -298,9 +299,9 @@ def test_agent_text_as_evidence_is_only_proposed(tmp_path, monkeypatch, registry
     import credence.mcp_server as ms
     repo = _git_repo(tmp_path / "repo")
     monkeypatch.chdir(repo)
-    cid = ms.credence_register("I think the token TTL is 3600 seconds.", "agent-sid",
+    cid = tool_fn(ms.credence_register)("I think the token TTL is 3600 seconds.", "agent-sid",
                                source_type="user_estimate")["constraint_id"]
-    r = ms.credence_verify(cid, "3600", "agent-sid",
+    r = tool_fn(ms.credence_verify)(cid, "3600", "agent-sid",
                            evidence="I checked, the token TTL is 3600 seconds.", source="user")
     assert r["status"] == "proposed"
 
@@ -458,8 +459,8 @@ def test_previous_session_claim_keeps_provenance_and_survives_reset(tmp_path, mo
     repo = _git_repo(tmp_path / "repo")
     _observe("I think the cache TTL is 300 seconds.", repo, sid="cc-earlier-session")
     monkeypatch.chdir(repo)
-    ms.credence_reset("agent-current-session")            # resets only the current session
-    rows = ms.credence_constraints("agent-current-session")["constraints"]
+    tool_fn(ms.credence_reset)("agent-current-session")            # resets only the current session
+    rows = tool_fn(ms.credence_constraints)("agent-current-session")["constraints"]
     hit = [r for r in rows if "cache TTL" in r["content"]]
     assert hit and hit[0]["session_id"] == "cc-earlier-session"   # origin session kept
     assert hit[0].get("source")                                    # origin type kept
@@ -470,7 +471,7 @@ def test_repository_warning_is_not_a_violation(tmp_path, monkeypatch, registry_d
     repo = _git_repo(tmp_path / "repo")
     _observe("I think the cache TTL is 300 seconds.", repo, sid="cc-earlier")
     monkeypatch.chdir(repo)
-    g = ms.credence_gate("Write", "set cache ttl 300 seconds in config", "agent-now")
+    g = tool_fn(ms.credence_gate)("Write", "set cache ttl 300 seconds in config", "agent-now")
     assert g["proceed"] is True and g["blocked_by"] == [] and g["warnings"]
     assert "advisory" in g["recommendation"].lower() or "caution" in g["recommendation"].lower()
     rc, out, _ = _hook("Write", {"file_path": os.path.join(repo, "c.py"),
