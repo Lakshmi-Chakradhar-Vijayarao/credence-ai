@@ -354,8 +354,11 @@ class TestHookDegradationWarning:
         r = subprocess.run([sys.executable, "-c", _FORCE_IMPORT_FAILURE.format(mod="hooks")],
                            input=json.dumps(payload), env=_env(tmp_path), cwd=str(tmp_path),
                            capture_output=True, text=True, timeout=30)
-        assert r.returncode == 0
+        # Execution failure is reported as exit 1 (not 0), so Claude Code's
+        # onFailure policy applies; the degradation message is still shown.
+        assert r.returncode == 1
         assert "Credence enforcement inactive" in r.stderr
+        assert "requirements were NOT checked" in r.stderr
 
     def test_post_hook_warns_when_evaluator_unavailable(self, tmp_path):
         target = tmp_path / "config.yaml"

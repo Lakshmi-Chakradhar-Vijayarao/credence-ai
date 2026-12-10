@@ -327,13 +327,22 @@ def run_inspect(repo_path: str, verbose: bool = False) -> None:
     if evidence.test_artifacts:
         print(f"  Test artifacts ({len(evidence.test_artifacts)}):")
         for ta in evidence.test_artifacts:
-            freshness = ""
-            if ta.is_fresh is True:
-                freshness = "  [fresh]"
-            elif ta.is_fresh is False:
-                freshness = "  [STALE — from older commit]"
-            status = "PASS" if ta.failed == 0 and ta.errors == 0 else f"FAIL ({ta.failed} failed, {ta.errors} errors)"
-            print(f"    {status:30s}  {ta.passed} passed  {ta.path}{freshness}")
+            if getattr(ta, "source_binding", "unbound") == "unbound":
+                binding = "  [not source-bound"
+                if ta.is_fresh is True:
+                    binding += "; written after HEAD commit by mtime only"
+                elif ta.is_fresh is False:
+                    binding += "; mtime earlier than HEAD commit, likely stale"
+                binding += "]"
+            else:
+                binding = f"  [bound: {ta.source_binding}]"
+            if ta.failed or ta.errors:
+                status = f"FAIL ({ta.failed} failed, {ta.errors} errors)"
+            elif not ta.passed:
+                status = "NO PASSING TESTS RECORDED"
+            else:
+                status = "no failures recorded"
+            print(f"    {status:30s}  {ta.passed} passed  {ta.path}{binding}")
     else:
         print("  Test artifacts: none found")
 
@@ -855,6 +864,17 @@ def run_test(repo_path: str, test_args: list[str], session_id: str = "") -> None
     else:
         print("  Parse result:  FAILED — could not parse test counts from output")
         print("                 (Do not infer all-pass from exit code alone)")
+    from credence.knowledge import receipt_outcome, failure_cause
+    outcome, reason = receipt_outcome(result.exit_code, result.parse_success, result.passed,
+                                      result.failed, result.errors)
+    print(f"  Outcome:       {outcome} — {reason}")
+    if outcome != "passed":
+        cause = failure_cause(outcome, result.stdout + result.stderr)
+        print("  Cause:         undetermined — this run does not establish the cause "
+              "(implementation, test or environment)")
+        if cause["environment_signatures"]:
+            print(f"  Log mentions:  {', '.join(cause['environment_signatures'])} "
+                  "(possible environment failure; informational only)")
     if result.modified_during:
         print("  Modified during execution: YES — source changed during the run")
         print("  Receipt status: INAPPLICABLE — not evidence about the current source")
@@ -885,7 +905,7 @@ def _apply_test_receipts(results, claims, repo_path: str) -> None:
     if not tp:
         return
     try:
-        from credence.knowledge import KnowledgeStore
+        from credence.knowledge import KnowledgeStore, receipt_outcome
         ks = KnowledgeStore.for_repo(repo_path)
         ks.refresh_test_staleness(repo_path)
         receipts = [r for r in ks.list_test_receipts() if r.get("status") != "SUPERSEDED"]
@@ -904,11 +924,21 @@ def _apply_test_receipts(results, claims, repo_path: str) -> None:
             res.status = VerificationStatus.STALE
             res.evidence_detail = f"Latest test receipt is {status}: {why}. Run `credence test -- <command>` again."
             res.severity = "medium"
-        elif (rec.get("failed") or 0) or (rec.get("errors") or 0) or not rec.get("passed"):
+            continue
+        outcome, reason = receipt_outcome(rec.get("exit_code"), bool(rec.get("parse_success")),
+                                          rec.get("passed"), rec.get("failed"), rec.get("errors"))
+        if outcome == "tests_failed":
             res.status = VerificationStatus.CONTRADICTED
             res.evidence_detail = (f"Latest test receipt for the current source: {rec.get('passed') or 0} passed, "
-                                   f"{rec.get('failed') or 0} failed, {rec.get('errors') or 0} errors.")
+                                   f"{rec.get('failed') or 0} failed, {rec.get('errors') or 0} errors "
+                                   f"(exit code {rec.get('exit_code')}). The tests did not all pass; the cause "
+                                   f"(implementation, test or environment) is not established by the receipt.")
             res.severity = "high"
+        elif outcome != "passed":
+            res.status = VerificationStatus.UNVERIFIED
+            res.evidence_detail = (f"Latest test receipt does not support a pass: {outcome} — {reason}. "
+                                   f"Cause not established.")
+            res.severity = "medium"
         elif claim.value and str(rec.get("passed")) != str(claim.value):
             res.status = VerificationStatus.CONTRADICTED
             res.evidence_detail = (f"Claim says {claim.value} tests passed; latest receipt for the current "
@@ -1168,7 +1198,8 @@ def run_status(repo_path: str, verbose: bool = False) -> None:
     elif trusted.requirements:
         n = len(trusted.requirements)
         ok = len(report.still_verified) if report else 0
-        unk = (len(report.still_unverified) + len(report.not_applicable) + len(report.newly_stale)) if report else 0
+        unk = (len(report.still_unverified) + len(report.not_applicable) + len(report.newly_stale)
+               + len(report.unevaluable)) if report else 0
         bad = len(ov["violations"])
         label = ("Saved requirements (not approved)" if trusted.trust_state == TrustState.UNAPPROVED
                  else "Approved requirements")

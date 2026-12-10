@@ -37,10 +37,16 @@ class RegressionReport:
     still_unverified: list[VerificationResult] = field(default_factory=list)
     contradicted: list[VerificationResult] = field(default_factory=list)
     not_applicable: list[VerificationResult] = field(default_factory=list)
+    # Previously verified, relevant files changed, and the requirement can no longer be
+    # evaluated (UNVERIFIED now). Not "stale" and not "contradicted": unevaluable.
+    unevaluable: list[tuple[dict, VerificationResult]] = field(default_factory=list)
 
     @property
     def has_violations(self) -> bool:
-        return bool(self.contradicted or self.newly_stale)
+        # Fails closed: a requirement that was verified and can no longer be evaluated
+        # after its files changed is reported as a violation, as before this split.
+        # A passing re-check is not a violation.
+        return bool(self.contradicted or self.newly_stale or self.unevaluable)
 
     @property
     def total(self) -> int:
@@ -50,6 +56,7 @@ class RegressionReport:
             + len(self.still_unverified)
             + len(self.contradicted)
             + len(self.not_applicable)
+            + len(self.unevaluable)
         )
 
 
@@ -167,36 +174,18 @@ def regression_report(
 
         elif result.status == VerificationStatus.VERIFIED:
             if req["id"] in stale_ids:
-                # Was verified before, files changed, re-verified now — still good
-                # Mark it as STALE in the report to show it was re-checked
-                stale_result = VerificationResult(
-                    status=VerificationStatus.STALE,
-                    claim_text=result.claim_text,
-                    claim_type=result.claim_type,
-                    evidence_path=result.evidence_path,
-                    evidence_detail=(
-                        f"[Re-verified after file changes] {result.evidence_detail}"
-                    ),
-                    severity="low",
-                )
-                report.newly_stale.append((req, stale_result))
-            else:
-                report.still_verified.append(result)
+                # Files changed since the last verification and the re-check passes:
+                # still verified, annotated as re-checked. Not stale, not a violation.
+                result.evidence_detail = f"[Re-checked after file changes] {result.evidence_detail}"
+            report.still_verified.append(result)
 
         elif result.status == VerificationStatus.UNVERIFIED:
             if req["id"] in stale_ids:
-                stale_result = VerificationResult(
-                    status=VerificationStatus.STALE,
-                    claim_text=result.claim_text,
-                    claim_type=result.claim_type,
-                    evidence_path=result.evidence_path,
-                    evidence_detail=(
-                        f"[Files changed since last verification — re-verify] "
-                        f"{result.evidence_detail}"
-                    ),
-                    severity="medium",
+                result.evidence_detail = (
+                    f"[Previously verified; files changed and the requirement can no longer be "
+                    f"evaluated] {result.evidence_detail}"
                 )
-                report.newly_stale.append((req, stale_result))
+                report.unevaluable.append((req, result))
             else:
                 report.still_unverified.append(result)
 
@@ -222,17 +211,12 @@ def print_regression_report(report: RegressionReport, verbose: bool = False) -> 
         return
 
     # Header
-    if report.has_violations:
-        print(f"  {len(report.contradicted)} CONTRADICTED  "
-              f"{len(report.newly_stale)} STALE  "
-              f"{len(report.still_verified)} verified  "
-              f"{len(report.still_unverified)} unverified  "
-              f"({total} total)")
-    else:
-        print(f"  {len(report.still_verified)} verified  "
-              f"{len(report.newly_stale)} re-checked (stale)  "
-              f"{len(report.still_unverified)} unverified  "
-              f"({total} total)")
+    print(f"  {len(report.contradicted)} CONTRADICTED  "
+          f"{len(report.newly_stale)} STALE  "
+          f"{len(report.unevaluable)} UNEVALUABLE  "
+          f"{len(report.still_verified)} verified  "
+          f"{len(report.still_unverified)} unverified  "
+          f"({total} total)")
 
     # Contradicted — always show
     if report.contradicted:
@@ -248,6 +232,15 @@ def print_regression_report(report: RegressionReport, verbose: bool = False) -> 
         print("  STALE (file changes since last verification):")
         for req, r in report.newly_stale:
             print(f"    ⚠  {r.claim_text}")
+            if verbose:
+                print(f"       {r.evidence_detail}")
+
+    # Unevaluable — always show
+    if report.unevaluable:
+        print()
+        print("  UNEVALUABLE (verified before; files changed; cannot be checked now):")
+        for req, r in report.unevaluable:
+            print(f"    ?  {r.claim_text}")
             if verbose:
                 print(f"       {r.evidence_detail}")
 

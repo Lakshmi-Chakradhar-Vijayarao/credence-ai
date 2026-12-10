@@ -41,7 +41,12 @@ else an id derived from the working directory.
 
 Exit codes:
   0  — proceed (or warn only; model receives additionalContext when warnings exist)
-  2  — block   (requirement contradiction; JSON deny emitted to stdout)
+  1  — execution failure: the hook could not evaluate the call (input that is not
+       a JSON object, the evaluator could not run, an unexpected error). A
+       diagnostic goes to stderr; the input itself is never echoed. Claude Code
+       treats this as a non-blocking error by default and blocks the call when the
+       hook has "onFailure": "block".
+  2  — block   (requirement contradiction or unevaluable protected change; JSON deny on stdout)
 """
 
 from __future__ import annotations
@@ -154,6 +159,14 @@ def _flatten(obj, depth: int = 0) -> str:
 # JSON ``systemMessage`` field, which Claude Code displays.
 _INACTIVE: list[str] = []
 _EMITTED: list[bool] = [False]
+# Execution failures: the call was not evaluated. Reported with exit code 1 so
+# that Claude Code's onFailure policy applies (exit 0 would read as success).
+_FAILED: list[str] = []
+EXIT_EXECUTION_FAILURE = 1
+
+
+def _fail(reason: str) -> None:
+    _FAILED.append(reason[:200])
 
 
 def _print_json(out: dict) -> None:
@@ -233,20 +246,51 @@ def _warn_inactive(exc: BaseException, tool_name: str, session_id: str) -> None:
 
 
 def main() -> int:
+    payload: dict = {}
     try:
         raw = sys.stdin.read()
-        payload = json.loads(raw) if raw.strip() else {}
-    except (json.JSONDecodeError, ValueError):
-        payload = {}
-    rc = _main(payload)
-    if _INACTIVE and not _EMITTED[0]:
+    except Exception as exc:
+        raw = ""
+        _fail(f"could not read hook input ({type(exc).__name__})")
+    if not _FAILED:
+        try:
+            parsed = json.loads(raw) if raw.strip() else None
+        except (json.JSONDecodeError, ValueError) as exc:
+            parsed = None
+            # Position only: the input may contain file content or secrets.
+            _fail(f"hook input is not valid JSON ({len(raw)} bytes, "
+                  f"error at position {getattr(exc, 'pos', '?')})")
+        if not _FAILED:
+            if isinstance(parsed, dict):
+                payload = parsed
+            elif parsed is None:
+                _fail("hook input is empty")
+            else:
+                _fail(f"hook input is a JSON {type(parsed).__name__}, not an object")
+    if _FAILED:
+        rc = EXIT_EXECUTION_FAILURE
+    else:
+        try:
+            rc = _main(payload)
+        except Exception as exc:
+            _warn_inactive(exc, str(payload.get("tool_name", "unknown")), "")
+            _fail(f"{type(exc).__name__}: {exc}")
+            rc = EXIT_EXECUTION_FAILURE
+    if _FAILED and rc != 2:
+        # A BLOCK (exit 2) already stops the call; otherwise report the failure.
+        rc = EXIT_EXECUTION_FAILURE
+        print("credence: pre-action hook could not evaluate this call; requirements were NOT "
+              "checked. Reason: " + "; ".join(_FAILED)
+              + ". Run `credence doctor`. With \"onFailure\": \"block\" the call is blocked; "
+              "otherwise it proceeds unchecked.", file=sys.stderr)
+    elif _INACTIVE and not _EMITTED[0]:
         _print_json({})
     try:
         from credence import heartbeat
         cwd = payload.get("cwd")
         heartbeat.record("pre_hook", cwd if isinstance(cwd, str) and cwd else None,
-                         status="inactive" if _INACTIVE else "ok",
-                         detail="; ".join(_INACTIVE))
+                         status="failed" if _FAILED else ("inactive" if _INACTIVE else "ok"),
+                         detail="; ".join(_FAILED or _INACTIVE))
     except Exception:
         pass
     return rc
@@ -279,15 +323,17 @@ def _main(payload: dict) -> int:
             receipts, err = evaluate_action_safe("pre-action", tool_name, payload,
                                                  session_id, repo_path)
             if err and not receipts:
-                # Not a protected repo: never block on our own failure, but never
-                # fail silently either. (In a protected repo err comes with a BLOCK
+                # Not a protected repo: report an execution failure (exit 1), never
+                # a silent success. (In a protected repo err comes with a BLOCK
                 # receipt whose reason says the evaluation failed.)
                 _warn_inactive(RuntimeError(err), tool_name, session_id)
+                _fail(f"evaluator failed: {err}")
             elif err:
                 _log_event({"event": "evaluation_failed", "tool_name": tool_name,
                             "session_id": session_id, "error": err[:200]})
         except Exception as exc:
             _warn_inactive(exc, tool_name, session_id)
+            _fail(f"{type(exc).__name__}: {exc}")
         try:
             if receipts:
                 block_receipts = [r for r in receipts if r.action == "BLOCK"]
@@ -325,6 +371,7 @@ def _main(payload: dict) -> int:
                     })
         except Exception as exc:
             _warn_inactive(exc, tool_name, session_id)
+            _fail(f"{type(exc).__name__}: {exc}")
 
     # --- Registry overlap check (advisory WARN only) -----------------------
     if not os.path.exists(db_path):

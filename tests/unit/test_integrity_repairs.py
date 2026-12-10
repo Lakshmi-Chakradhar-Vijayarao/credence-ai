@@ -386,7 +386,9 @@ def test_corrupt_snapshot_blocks_bash_in_opted_in_repo(protected_repo):
 
 def test_unreadable_credence_home_is_not_silently_enforcing(tmp_path):
     """An unreadable Credence home cannot be read for a snapshot: Bash is not
-    blocked in a repository that never approved anything (reported, not hidden)."""
+    blocked in a repository that never approved anything (reported, not hidden).
+    Reported as an execution failure (exit 1): Claude Code proceeds by default and
+    blocks only under "onFailure": "block"."""
     repo = _git_repo(tmp_path / "repo")
     home = tmp_path / "locked_home"
     home.mkdir()
@@ -397,7 +399,8 @@ def test_unreadable_credence_home_is_not_silently_enforcing(tmp_path):
                            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"},
                                              "session_id": "s", "cwd": repo}),
                            text=True, capture_output=True, cwd=_REPO, timeout=60, env=env)
-        assert p.returncode == 0 and '"deny"' not in p.stdout
+        assert p.returncode == 1 and '"deny"' not in p.stdout
+        assert "requirements were NOT checked" in p.stderr
     finally:
         os.chmod(home, 0o700)
 

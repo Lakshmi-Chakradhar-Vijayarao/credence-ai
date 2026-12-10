@@ -394,7 +394,8 @@ def _verify_test_claim(claim: Claim, evidence: EvidenceSet, state: Optional[Repo
             claim_text=claim.text,
             claim_type=claim.claim_type,
             evidence_path=artifact.path,
-            evidence_detail="Test artifact predates the current HEAD commit. Run tests to refresh evidence.",
+            evidence_detail=("Test artifact's modification time is earlier than the HEAD commit time "
+                             "(timestamp signal; the artifact is not source-bound). Run tests to refresh evidence."),
             severity="medium",
         )
 
@@ -450,13 +451,14 @@ def _verify_test_claim(claim: Claim, evidence: EvidenceSet, state: Optional[Repo
                 )
 
     # Check failures
-    if artifact.failed > 0:
+    if artifact.failed > 0 or artifact.errors > 0:
         return VerificationResult(
             status=VerificationStatus.CONTRADICTED,
             claim_text=claim.text,
             claim_type=claim.claim_type,
             evidence_path=artifact.path,
-            evidence_detail=f"Artifact records {artifact.failed} failed test(s) and {artifact.passed} passed. Claim asserts all tests passed.",
+            evidence_detail=(f"Artifact records {artifact.failed} failed test(s), {artifact.errors} error(s) and "
+                             f"{artifact.passed} passed. Claim asserts all tests passed."),
             severity="high",
         )
 
@@ -464,7 +466,7 @@ def _verify_test_claim(claim: Claim, evidence: EvidenceSet, state: Optional[Repo
     if claim.value is not None:
         try:
             claimed_count = int(claim.value)
-            actual_total = artifact.passed + artifact.failed + artifact.skipped
+            actual_total = artifact.passed + artifact.failed + artifact.errors + artifact.skipped
             if claimed_count != actual_total and claimed_count != artifact.passed:
                 return VerificationResult(
                     status=VerificationStatus.CONTRADICTED,

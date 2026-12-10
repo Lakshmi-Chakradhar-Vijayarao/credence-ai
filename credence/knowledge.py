@@ -823,9 +823,12 @@ class KnowledgeStore:
             for t in current_tests[:3]:
                 p = t.get("passed")
                 f = t.get("failed")
+                e = t.get("errors")
                 s = t.get("skipped")
                 total = t.get("total")
-                result = f"passed={p} failed={f} skipped={s} total={total}" if t.get("parse_success") else "parse failed"
+                outcome, _ = receipt_outcome(t.get("exit_code"), bool(t.get("parse_success")), p, f, e)
+                result = (f"{outcome}: passed={p} failed={f} errors={e} skipped={s} total={total} "
+                          f"exit={t.get('exit_code')}") if t.get("parse_success") else "parse failed"
                 lines.append(f"  [{t['receipt_id']}] {result}")
                 lines.append(f"    source_fp: {t['source_fp_after'][:12]}… | {t['created_at'][:19]}")
 
@@ -883,46 +886,119 @@ class TestRunResult:
     status: str = ""
 
 
+# Final pytest summary line, with or without "=" bars, e.g.
+#   "1 failed, 2 passed, 1 warning in 0.01s"
+#   "==== 3 failed, 10 passed in 75.32s (0:01:15) ===="
+#   "no tests ran in 0.00s"
+_SUMMARY_LINE = re.compile(r'^=*\s*(?P<body>\S.*?)\s+in\s+[\d.]+s(?:\s*\([\d:.]+\))?\s*=*$')
+# Every category pytest's terminal reporter prints (_pytest.terminal.KNOWN_TYPES, pytest 9).
+_SUMMARY_COUNT = re.compile(
+    r'^(\d+)\s+(failed|passed|skipped|deselected|xfailed|xpassed|warnings?|errors?|rerun|'
+    r'subtests passed|subtests failed|subtests skipped)$')
+_UNPARSED = dict(passed=None, failed=None, errors=None, skipped=None, total=None, parse_success=False)
+
+
 def _parse_pytest_output(stdout: str) -> dict:
     """
-    Parse pytest -q summary line.
-    Returns dict with passed/failed/errors/skipped/total and parse_success flag.
-    Never infers all-pass from exit code 0 alone.
+    Parse the final pytest summary line, independent of the order of its counts.
+
+    Returns dict with passed/failed/errors/skipped/total and parse_success.
+    A summary line containing any token that is not a known pytest count is
+    unparseable rather than partially read. Never infers all-pass from exit
+    code 0 alone; the exit code is judged separately by receipt_outcome().
     """
-    # Match lines like: "5 passed, 2 failed, 1 error, 1 skipped in 3.14s"
-    # or: "5 passed in 1.23s"
-    # or: "no tests ran"
-    pattern = re.compile(
-        r'(\d+)\s+passed'
-        r'(?:,\s*(\d+)\s+failed)?'
-        r'(?:,\s*(\d+)\s+error(?:s)?)?'
-        r'(?:,\s*(\d+)\s+skipped)?'
-        r'\s+in\s+[\d.]+s'
-    )
-    # Also handle: "1 failed in 0.12s"
-    fail_only = re.compile(r'(\d+)\s+failed(?:,\s*(\d+)\s+error(?:s)?)?\s+in\s+[\d.]+s')
-    no_tests = re.compile(r'no tests ran')
+    for raw in reversed(stdout.splitlines()):
+        m = _SUMMARY_LINE.match(raw.strip())
+        if not m:
+            continue
+        counts: dict[str, int] = {}
+        ok = True
+        for part in (p.strip() for p in m.group("body").split(",")):
+            if part == "no tests ran":
+                continue
+            c = _SUMMARY_COUNT.match(part)
+            if not c:
+                ok = False
+                break
+            key = {"error": "errors", "warning": "warnings"}.get(c.group(2), c.group(2))
+            if key in counts:
+                ok = False
+                break
+            counts[key] = int(c.group(1))
+        if not ok:
+            # A line shaped like a summary but carrying unknown tokens: do not guess.
+            return dict(_UNPARSED)
+        passed = counts.get("passed", 0)
+        failed = counts.get("failed", 0)
+        errors = counts.get("errors", 0)
+        skipped = counts.get("skipped", 0)
+        total = passed + failed + errors + skipped + counts.get("xfailed", 0) + counts.get("xpassed", 0)
+        return dict(passed=passed, failed=failed, errors=errors, skipped=skipped,
+                    total=total, parse_success=True)
+    return dict(_UNPARSED)
 
-    for line in reversed(stdout.splitlines()):
-        m = pattern.search(line)
-        if m:
-            passed = int(m.group(1))
-            failed = int(m.group(2)) if m.group(2) else 0
-            errors = int(m.group(3)) if m.group(3) else 0
-            skipped = int(m.group(4)) if m.group(4) else 0
-            total = passed + failed + errors + skipped
-            return dict(passed=passed, failed=failed, errors=errors,
-                        skipped=skipped, total=total, parse_success=True)
-        m2 = fail_only.search(line)
-        if m2:
-            failed = int(m2.group(1))
-            errors = int(m2.group(2)) if m2.group(2) else 0
-            return dict(passed=0, failed=failed, errors=errors,
-                        skipped=0, total=failed + errors, parse_success=True)
-        if no_tests.search(line):
-            return dict(passed=0, failed=0, errors=0, skipped=0, total=0, parse_success=True)
 
-    return dict(passed=None, failed=None, errors=None, skipped=None, total=None, parse_success=False)
+def receipt_outcome(exit_code: Optional[int], parse_success: bool, passed: Optional[int],
+                    failed: Optional[int], errors: Optional[int]) -> tuple[str, str]:
+    """
+    Classify a test run from its exit code AND its parsed counts.
+
+    Returns (outcome, reason). Outcomes:
+      passed           exit 0, counts parsed, >=1 passed, 0 failed, 0 errors
+      tests_failed     exit 1 with failures or errors counted (behavioural failure observed;
+                       the cause is not established by this classification)
+      no_tests         exit 5 (pytest: no tests collected)
+      execution_error  exit 2/3/4, a negative code (not found, timeout) or any other code
+      undetermined     missing exit code, unparsed counts, or counts inconsistent with the exit code
+    Only `passed` may support a claim that tests pass.
+    """
+    if exit_code is None:
+        return "undetermined", "no exit code was recorded for this run"
+    if exit_code in (2, 3, 4) or exit_code < 0 or exit_code not in (0, 1, 5):
+        meaning = {2: "interrupted (e.g. collection error)", 3: "internal error", 4: "usage error",
+                   -1: "command not found", -2: "timed out"}.get(exit_code, "unrecognised exit code")
+        return "execution_error", f"test command exited {exit_code}: {meaning}; tests did not complete"
+    if exit_code == 5:
+        return "no_tests", "test command exited 5: no tests were collected"
+    if not parse_success:
+        return "undetermined", f"exit code {exit_code} but the test summary could not be parsed"
+    p, f, e = passed or 0, failed or 0, errors or 0
+    if exit_code == 0:
+        if f or e:
+            return "undetermined", f"exit code 0 is inconsistent with {f} failed and {e} errors in the summary"
+        if not p:
+            return "undetermined", "exit code 0 but no passing tests were recorded"
+        return "passed", f"exit code 0; {p} passed, 0 failed, 0 errors"
+    # exit_code == 1
+    if f or e:
+        return "tests_failed", f"exit code 1; {f} failed, {e} errors"
+    return "undetermined", "exit code 1 but the summary records no failures or errors"
+
+
+# Log text that MAY indicate an environment failure rather than an implementation failure.
+# Informational only: a genuine regression can print the same text, so these never decide a verdict.
+_ENVIRONMENT_SIGNATURES = [
+    ("ConnectionError", re.compile(r'\bConnectionError\b')),
+    ("name resolution failure", re.compile(r'Temporary failure in name resolution|Name or service not known|'
+                                           r'nodename nor servname provided|NameResolutionError')),
+    ("network unreachable", re.compile(r'Network is unreachable')),
+    ("connection refused", re.compile(r'Connection refused|ConnectionRefusedError')),
+    ("missing module", re.compile(r'\bModuleNotFoundError\b')),
+    ("disk full", re.compile(r'No space left on device')),
+]
+
+
+def failure_cause(outcome: str, output: str) -> dict:
+    """
+    Attribution of a non-passing run. The cause is always reported as "undetermined":
+    neither the exit code nor log text establishes whether the implementation, the test
+    or the environment is at fault. Matching environment signatures are listed as
+    information for a human reviewer, never as a conclusion.
+    """
+    sigs = [name for name, rx in _ENVIRONMENT_SIGNATURES if rx.search(output or "")]
+    if outcome == "passed":
+        return {"cause": "not_applicable", "environment_signatures": []}
+    return {"cause": "undetermined", "environment_signatures": sigs}
 
 
 def _get_pytest_config_fp(repo_path: str) -> Optional[str]:

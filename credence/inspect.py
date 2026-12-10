@@ -45,7 +45,12 @@ class TestArtifact:
     errors: int
     skipped: int
     commit_sha: Optional[str]  # None if not embedded in artifact
-    is_fresh: Optional[bool]   # True/False/None (None = cannot determine)
+    # Modification-time heuristic only: True/False compares the artifact's mtime with the
+    # HEAD commit time; None = cannot determine. Never source-bound freshness (see source_binding).
+    is_fresh: Optional[bool]
+    # "unbound": the artifact carries no record of the source it ran against.
+    # Only a commit_sha matching HEAD binds an artifact to the source.
+    source_binding: str = "unbound"
 
 
 @dataclass
@@ -378,25 +383,43 @@ def _parse_pytest_xml(path: str, head_sha: Optional[str]) -> Optional[TestArtifa
     try:
         tree = ET.parse(path)
         root = tree.getroot()
-        # Handle both <testsuites> and <testsuite> roots
-        if root.tag == "testsuites":
-            suites = root.findall("testsuite")
-        else:
-            suites = [root]
-
+        # Definitions (each test counted once per category, as pytest's summary does):
+        #   failed  = testcases with a <failure> child
+        #   errors  = testcases with an <error> child
+        #   skipped = testcases with a <skipped> child and no failure/error
+        #   passed  = testcases with none of these
+        # When per-testcase elements exist they are authoritative. Otherwise the
+        # attributes of leaf <testsuite> elements are summed (enclosing suites repeat
+        # their children's totals and are ignored), with
+        #   passed = tests - failures - errors - skipped.
         passed = failed = errors = skipped = 0
-        for suite in suites:
-            # Use per-suite counts to avoid accumulation bug across multiple suites
-            s_failed = int(suite.get("failures", 0)) + int(suite.get("errors", 0))
-            s_errors = int(suite.get("errors", 0))
-            s_skipped = int(suite.get("skipped", 0))
-            s_total = int(suite.get("tests", 0))
-            failed += s_failed
-            errors += s_errors
-            skipped += s_skipped
-            passed += max(0, s_total - s_failed - s_skipped)
+        cases = list(root.iter("testcase"))
+        if cases:
+            for case in cases:
+                has_failure = case.find("failure") is not None
+                has_error = case.find("error") is not None
+                failed += has_failure
+                errors += has_error
+                if not (has_failure or has_error):
+                    if case.find("skipped") is not None:
+                        skipped += 1
+                    else:
+                        passed += 1
+        else:
+            # root.iter includes the root itself when it is a <testsuite>
+            leaves = [st for st in root.iter("testsuite") if st.find("testsuite") is None]
+            for suite in leaves:
+                s_failed = int(suite.get("failures", 0))
+                s_errors = int(suite.get("errors", 0))
+                s_skipped = int(suite.get("skipped", 0))
+                s_total = int(suite.get("tests", 0))
+                failed += s_failed
+                errors += s_errors
+                skipped += s_skipped
+                passed += max(0, s_total - s_failed - s_errors - s_skipped)
 
-        # Check if artifact is fresh relative to HEAD
+        # Modification-time heuristic relative to the HEAD commit time. This is NOT
+        # source-bound freshness: the artifact is reported as source_binding="unbound".
         is_fresh = None
         if head_sha:
             try:
@@ -436,7 +459,7 @@ def _parse_jest_json(path: str) -> Optional[TestArtifact]:
         skipped = data.get("numPendingTests", 0) + data.get("numTodoTests", 0)
         return TestArtifact(
             path=path, format="jest_json",
-            passed=passed, failed=failed, errors=0, skipped=skipped,
+            passed=passed, failed=failed, errors=data.get("numRuntimeErrorTestSuites", 0), skipped=skipped,
             commit_sha=None, is_fresh=None,
         )
     except Exception:

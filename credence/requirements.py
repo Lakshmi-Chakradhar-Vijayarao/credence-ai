@@ -198,16 +198,6 @@ def check_requirement(
     req_id = req.get("id", "?")
     text = req.get("text", "")
 
-    # Check if previous verification is stale
-    last_sha = req.get("last_verified_sha")
-    if last_sha and state and state.head_sha and last_sha != state.head_sha:
-        # Check if any files relevant to this requirement have changed
-        relevant_files = _relevant_files(req)
-        changed_paths = {f.path for f in (state.changed_files if state else [])}
-        if any(rf in changed_paths for rf in relevant_files):
-            # Will re-verify below; mark will be updated after check
-            pass  # fall through to re-check
-
     if check_type == "numeric_max":
         return _check_numeric(req, evidence, "max")
     elif check_type == "numeric_min":
@@ -229,15 +219,6 @@ def check_requirement(
             evidence_detail=f"Unknown check_type '{check_type}' — cannot verify.",
             severity="low",
         )
-
-
-def _relevant_files(req: dict) -> list[str]:
-    files = []
-    if "file" in req:
-        files.append(req["file"])
-    if req.get("check_type") in ("dependency_absent", "dependency_present"):
-        files += ["requirements.txt", "package-lock.json", "poetry.lock", "Pipfile.lock"]
-    return files
 
 
 def _check_numeric(req: dict, evidence: EvidenceSet, mode: str) -> VerificationResult:
