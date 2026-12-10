@@ -69,6 +69,8 @@ class EvidenceSet:
     config_files: list[ConfigFile]
     lockfile_changes: list[LockfileChange]
     benchmark_files: list[str]
+    # Full lockfile content (not just diffs): absolute_path → [package_strings]
+    full_lockfile_packages: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -79,6 +81,13 @@ class RepoState:
     changed_files: list[ChangedFile]
     has_uncommitted: bool
     single_commit: bool   # no parent available
+    # Paths of files with uncommitted changes vs HEAD (staged + unstaged; excludes committed diffs).
+    # Used for working-tree freshness: committed changes are not a staleness signal.
+    uncommitted_files: set = None  # set[str]; None when git is unavailable
+
+    def __post_init__(self):
+        if self.uncommitted_files is None:
+            self.uncommitted_files = set()
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +118,24 @@ def _run(cmd: list[str], cwd: str) -> tuple[int, str]:
 def _head_sha(repo_path: str) -> Optional[str]:
     rc, out = _run(["git", "rev-parse", "HEAD"], repo_path)
     return out.strip() if rc == 0 and out.strip() else None
+
+
+def _uncommitted_file_paths(repo_path: str) -> set:
+    """
+    Return paths of files with uncommitted changes vs HEAD (staged, unstaged, or untracked).
+    Does NOT include changes already committed in the latest commit.
+    Used to identify source-file changes that tests have not been run against.
+    """
+    result: set = set()
+    # Staged and unstaged tracked changes
+    rc, out = _run(["git", "diff", "HEAD", "--name-only"], repo_path)
+    if rc == 0:
+        result.update(p.strip() for p in out.splitlines() if p.strip())
+    # Untracked files (new source files not yet staged)
+    rc, out = _run(["git", "ls-files", "--others", "--exclude-standard"], repo_path)
+    if rc == 0:
+        result.update(p.strip() for p in out.splitlines() if p.strip())
+    return result
 
 
 def _parent_sha(repo_path: str) -> Optional[str]:
@@ -168,12 +195,151 @@ def _changed_files(repo_path: str, parent_sha: Optional[str]) -> list[ChangedFil
     return files
 
 
-def _get_diff_lines(repo_path: str, file_path: str) -> list[str]:
-    rc, out = _run(["git", "diff", "HEAD", "--", file_path], repo_path)
-    if rc != 0:
-        rc, out = _run(["git", "diff", "--cached", "--", file_path], repo_path)
-    lines = [_redact(line) for line in out.splitlines()[:100]]
-    return lines
+def _has_working_tree_changes(repo_path: str) -> bool:
+    """True when git working tree has staged, unstaged, or untracked changes."""
+    rc, out = _run(["git", "status", "--porcelain"], repo_path)
+    return rc == 0 and bool(out.strip())
+
+
+def _get_diff_lines(
+    repo_path: str,
+    file_path: str,
+    parent_sha: Optional[str] = None,
+) -> list[str]:
+    """Return redacted diff lines for a file.
+
+    For committed changes (parent_sha given) uses the committed diff.
+    For staged/unstaged changes falls back to working-tree diffs.
+    """
+    if parent_sha:
+        rc, out = _run(["git", "diff", parent_sha, "HEAD", "--", file_path], repo_path)
+        if rc == 0 and out.strip():
+            return [_redact(line) for line in out.splitlines()[:100]]
+    # Staged changes
+    rc, out = _run(["git", "diff", "--cached", "--", file_path], repo_path)
+    if rc == 0 and out.strip():
+        return [_redact(line) for line in out.splitlines()[:100]]
+    # Unstaged changes
+    rc, out = _run(["git", "diff", "--", file_path], repo_path)
+    return [_redact(line) for line in out.splitlines()[:100]]
+
+
+def _read_full_lockfile_packages(path: str) -> list[str]:
+    """
+    Read ALL package entries from a lockfile on disk — not just recent diffs.
+
+    Returns a list of package identifier strings (not normalized).
+    Returns [] when the file is missing, unreadable, or in an unsupported format.
+    """
+    if not os.path.exists(path):
+        return []
+    filename = os.path.basename(path)
+    try:
+        if filename.endswith("requirements.txt"):
+            pkgs = []
+            with open(path) as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and not line.startswith("-"):
+                        pkgs.append(line)
+            return pkgs
+
+        elif filename == "package-lock.json":
+            with open(path) as f:
+                data = json.load(f)
+            # NPM lockfile v2/v3 uses "packages", v1 uses "dependencies"
+            packages = data.get("packages", data.get("dependencies", {}))
+            return [k.replace("node_modules/", "") for k in packages if k]
+
+        elif filename == "poetry.lock":
+            pkgs = []
+            in_pkg = False
+            with open(path) as f:
+                for line in f:
+                    line = line.strip()
+                    if line == "[[package]]":
+                        in_pkg = True
+                    elif in_pkg and line.startswith("name"):
+                        m = re.search(r'name\s*=\s*"([^"]+)"', line)
+                        if m:
+                            pkgs.append(m.group(1))
+                            in_pkg = False
+            return pkgs
+
+        elif filename == "Pipfile.lock":
+            with open(path) as f:
+                data = json.load(f)
+            default = data.get("default", {})
+            develop = data.get("develop", {})
+            return list(default.keys()) + list(develop.keys())
+
+    except Exception:
+        pass
+    return []
+
+
+def _normalize_pkg(name: str) -> str:
+    """
+    Normalize a package name for ecosystem-aware comparison.
+
+    Python: lowercase, replace hyphens with underscores, strip version specifiers.
+    NPM: lowercase.
+    NPM scoped: @scope/pkg → keep as "scope/pkg" (not stripped to "")
+    """
+    name = name.strip()
+    # NPM scoped packages like @scope/pkg: strip leading @ before version-specifier split
+    # so @scope/pkg does not reduce to "" when split on @
+    if name.startswith("@"):
+        name = name[1:]
+    # Strip version specifiers: pkg==1.0, pkg>=1.0, pkg[extra], pkg@1.0
+    base = re.split(r'[=<>!@\[]', name)[0].strip()
+    return base.lower().replace("-", "_")
+
+
+def _resolve_config_key(
+    config_files: list,
+    target_key: str,
+    target_file: str = "",
+) -> tuple[list[tuple[str, str, float]], bool]:
+    """
+    Find config values matching target_key with structured key resolution.
+
+    Uses word-boundary matching at path segment level:
+      - 'timeout'  matches 'timeout', 'server.timeout', 'app.db.timeout'
+      - 'timeout'  does NOT match 'timeout_ms', 'request_timeout'
+      - 'server.timeout' matches only the exact dotted path
+
+    Returns: (matches, is_ambiguous)
+      matches:      [(file_path, key_path, value), ...]
+      is_ambiguous: True when multiple matches have differing values
+    """
+    key_lower = target_key.lower().strip()
+
+    if "." in key_lower:
+        # Dotted path: require exact match
+        pattern = re.compile(r'^' + re.escape(key_lower) + r'$', re.I)
+    else:
+        # Single word: must be a complete path segment (not a suffix of an underscore-joined name)
+        pattern = re.compile(r'(?:^|\.)' + re.escape(key_lower) + r'$', re.I)
+
+    matches = []
+    for cf in config_files:
+        if target_file and not (
+            cf.path.endswith(target_file)
+            or os.path.basename(cf.path) == os.path.basename(target_file)
+        ):
+            continue
+        for key_path, actual_val in cf.numeric_values.items():
+            if pattern.search(key_path.lower()):
+                matches.append((cf.path, key_path, actual_val))
+
+    if len(matches) <= 1:
+        return matches, False
+
+    # Multiple matches: ambiguous when values differ
+    vals = [v for _, _, v in matches]
+    all_same = all(abs(v - vals[0]) < 0.01 for v in vals)
+    return matches, not all_same
 
 
 # ---------------------------------------------------------------------------
@@ -220,11 +386,15 @@ def _parse_pytest_xml(path: str, head_sha: Optional[str]) -> Optional[TestArtifa
 
         passed = failed = errors = skipped = 0
         for suite in suites:
-            failed += int(suite.get("failures", 0)) + int(suite.get("errors", 0))
-            errors += int(suite.get("errors", 0))
-            skipped += int(suite.get("skipped", 0))
-            total = int(suite.get("tests", 0))
-            passed += total - failed - skipped
+            # Use per-suite counts to avoid accumulation bug across multiple suites
+            s_failed = int(suite.get("failures", 0)) + int(suite.get("errors", 0))
+            s_errors = int(suite.get("errors", 0))
+            s_skipped = int(suite.get("skipped", 0))
+            s_total = int(suite.get("tests", 0))
+            failed += s_failed
+            errors += s_errors
+            skipped += s_skipped
+            passed += max(0, s_total - s_failed - s_skipped)
 
         # Check if artifact is fresh relative to HEAD
         is_fresh = None
@@ -379,17 +549,15 @@ def inspect_repo(repo_path: str) -> RepoState:
 
     changed = _changed_files(repo_path, parent_sha)
 
-    # Enrich with diff lines for modified files (redacted)
+    # Enrich with diff lines for modified files (redacted), using committed diff when possible
     for f in changed:
         if f.status in ("modified", "added") and not f.diff_lines:
-            f.diff_lines = _get_diff_lines(repo_path, f.path)
+            f.diff_lines = _get_diff_lines(repo_path, f.path, parent_sha)
 
-    # has_uncommitted = True when there are staged, unstaged-modified, or untracked changes
-    has_uncommitted = any(f.staged or f.status == "untracked" for f in changed) or any(
-        f.status in ("modified", "added", "deleted") and not f.staged
-        for f in changed
-        if not any(cf.path == f.path and cf.staged for cf in changed)
-    )
+    # Use git status --porcelain for reliable uncommitted-changes detection
+    has_uncommitted = _has_working_tree_changes(repo_path)
+
+    uncommitted = _uncommitted_file_paths(repo_path)
 
     return RepoState(
         repo_path=repo_path,
@@ -398,6 +566,7 @@ def inspect_repo(repo_path: str) -> RepoState:
         changed_files=changed,
         has_uncommitted=has_uncommitted,
         single_commit=single_commit,
+        uncommitted_files=uncommitted,
     )
 
 
@@ -412,7 +581,7 @@ def find_evidence(repo_path: str, changed_files: Optional[list[ChangedFile]] = N
     head_sha = _head_sha(repo_path)
     parent_sha = _parent_sha(repo_path)
 
-    # Test artifacts
+    # Test artifacts — sort by mtime descending so the most recent is [0]
     test_artifacts: list[TestArtifact] = []
     for pattern in _PYTEST_XML_PATTERNS:
         for p in _find_files(repo_path, [pattern]):
@@ -424,11 +593,19 @@ def find_evidence(repo_path: str, changed_files: Optional[list[ChangedFile]] = N
             artifact = _parse_jest_json(p)
             if artifact:
                 test_artifacts.append(artifact)
+    test_artifacts.sort(
+        key=lambda a: os.path.getmtime(a.path) if os.path.exists(a.path) else 0,
+        reverse=True,
+    )
 
-    # Config files
+    # Config files — deduplicate by resolved path before parsing
+    seen_config_paths: set[str] = set()
     config_files: list[ConfigFile] = []
     for fmt, patterns in _CONFIG_PATTERNS.items():
         for p in _find_files(repo_path, patterns):
+            if p in seen_config_paths:
+                continue
+            seen_config_paths.add(p)
             if fmt == "yaml":
                 cf = _parse_config_yaml(p)
             elif fmt == "toml":
@@ -438,13 +615,22 @@ def find_evidence(repo_path: str, changed_files: Optional[list[ChangedFile]] = N
             if cf and cf.numeric_values:
                 config_files.append(cf)
 
-    # Lockfile changes
+    # Lockfile changes (diff-based) + full content
     lockfile_changes: list[LockfileChange] = []
+    full_lockfile_packages: dict[str, list[str]] = {}
+    seen_lockfile_paths: set[str] = set()
     for lockfile in _LOCKFILE_PATTERNS:
         for p in _find_files(repo_path, [lockfile], max_depth=2):
+            if p in seen_lockfile_paths:
+                continue
+            seen_lockfile_paths.add(p)
             change = _parse_lockfile_diff(repo_path, p, parent_sha)
             if change:
                 lockfile_changes.append(change)
+            # Always read full content — needed for dependency_absent checks
+            pkgs = _read_full_lockfile_packages(p)
+            if pkgs:
+                full_lockfile_packages[p] = pkgs
 
     # Benchmark files
     benchmark_files: list[str] = []
@@ -456,4 +642,5 @@ def find_evidence(repo_path: str, changed_files: Optional[list[ChangedFile]] = N
         config_files=config_files,
         lockfile_changes=lockfile_changes,
         benchmark_files=benchmark_files,
+        full_lockfile_packages=full_lockfile_packages,
     )

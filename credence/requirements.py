@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from .inspect import EvidenceSet, RepoState
+from .inspect import EvidenceSet, RepoState, _normalize_pkg, _resolve_config_key
 from .verifier import VerificationResult, VerificationStatus
 
 
@@ -79,6 +79,7 @@ def _save_all(repo_path: str, requirements: list[dict]) -> None:
 def save_requirement(repo_path: str, req: dict) -> str:
     """
     Add a new requirement. Returns the requirement ID.
+    Also updates the approved-reference snapshot outside the project directory.
 
     req must contain: text, check_type, and check_type-specific fields.
     """
@@ -111,9 +112,21 @@ def save_requirement(repo_path: str, req: dict) -> str:
             pass
 
     req_id = _req_id(req.get("text", "") + check_type)
-    # Idempotent: don't add duplicate
+    # Idempotent for an active entry. A retired entry with the same identity is
+    # reactivated (history kept in reactivated_at), not silently left retired.
     for existing in all_data:
         if existing.get("id") == req_id:
+            if existing.get("retired"):
+                existing["retired"] = False
+                existing.setdefault("reactivated_at", [])
+                if isinstance(existing["reactivated_at"], list):
+                    existing["reactivated_at"].append(datetime.now(timezone.utc).isoformat())
+                existing.update({k: v for k, v in req.items()
+                                 if k not in ("id", "text", "check_type", "created_at")})
+                _save_all(repo_path, all_data)
+            elif "enforced" in req and "enforced" not in existing:
+                existing["enforced"] = req["enforced"]
+                _save_all(repo_path, all_data)
             return req_id
 
     now = datetime.now(timezone.utc).isoformat()
@@ -228,10 +241,17 @@ def _relevant_files(req: dict) -> list[str]:
 
 
 def _check_numeric(req: dict, evidence: EvidenceSet, mode: str) -> VerificationResult:
-    """Check numeric_max / numeric_min / numeric_exact requirement."""
+    """
+    Check numeric_max / numeric_min / numeric_exact requirement.
+
+    Uses structured key resolution: 'timeout' matches 'server.timeout' but NOT
+    'timeout_ms'. When multiple keys match with differing values, returns UNVERIFIED
+    rather than choosing arbitrarily.
+    """
     target_file = req.get("file", "")
     target_key = req.get("key", "")
     text = req.get("text", "")
+    check_type = req.get("check_type", "")
 
     if mode == "max":
         threshold = float(req.get("maximum", 0))
@@ -246,40 +266,53 @@ def _check_numeric(req: dict, evidence: EvidenceSet, mode: str) -> VerificationR
         compare = lambda v: abs(v - threshold) < 0.01
         compare_desc = f"== {threshold}"
 
-    for cf in evidence.config_files:
-        # Match by file name or path suffix
-        if not (cf.path.endswith(target_file) or target_file in cf.path):
-            continue
-        # Find the key
-        key_lower = target_key.lower()
-        for key_path, actual_val in cf.numeric_values.items():
-            if key_path.lower().endswith(key_lower) or key_lower in key_path.lower():
-                if compare(actual_val):
-                    return VerificationResult(
-                        status=VerificationStatus.VERIFIED,
-                        claim_text=text,
-                        claim_type=f"requirement:{req.get('check_type')}",
-                        evidence_path=cf.path,
-                        evidence_detail=f"Key '{key_path}' = {actual_val}. Requirement: {compare_desc}. ✓",
-                        severity="low",
-                    )
-                else:
-                    return VerificationResult(
-                        status=VerificationStatus.CONTRADICTED,
-                        claim_text=text,
-                        claim_type=f"requirement:{req.get('check_type')}",
-                        evidence_path=cf.path,
-                        evidence_detail=f"Key '{key_path}' = {actual_val}. Requirement: {compare_desc}. VIOLATED.",
-                        severity="high",
-                    )
+    matches, is_ambiguous = _resolve_config_key(evidence.config_files, target_key, target_file)
 
+    if not matches:
+        return VerificationResult(
+            status=VerificationStatus.UNVERIFIED,
+            claim_text=text,
+            claim_type=f"requirement:{check_type}",
+            evidence_path=None,
+            evidence_detail=(
+                f"Key '{target_key}' not found in discovered config files"
+                + (f" matching '{target_file}'" if target_file else "")
+                + ". To specify a nested key use dotted notation, e.g. 'server.timeout'."
+            ),
+            severity="medium",
+        )
+
+    if is_ambiguous:
+        paths = "; ".join(f"{kp}={v}" for _, kp, v in matches)
+        return VerificationResult(
+            status=VerificationStatus.UNVERIFIED,
+            claim_text=text,
+            claim_type=f"requirement:{check_type}",
+            evidence_path=None,
+            evidence_detail=(
+                f"Key '{target_key}' is ambiguous — multiple config keys match with "
+                f"different values: {paths}. Specify a dotted path to disambiguate."
+            ),
+            severity="medium",
+        )
+
+    file_path, key_path, actual_val = matches[0]
+    if compare(actual_val):
+        return VerificationResult(
+            status=VerificationStatus.VERIFIED,
+            claim_text=text,
+            claim_type=f"requirement:{check_type}",
+            evidence_path=file_path,
+            evidence_detail=f"Key '{key_path}' = {actual_val}. Requirement: {compare_desc}. ✓",
+            severity="low",
+        )
     return VerificationResult(
-        status=VerificationStatus.UNVERIFIED,
+        status=VerificationStatus.CONTRADICTED,
         claim_text=text,
-        claim_type=f"requirement:{req.get('check_type')}",
-        evidence_path=None,
-        evidence_detail=f"Config file '{target_file}' or key '{target_key}' not found in discovered config files.",
-        severity="medium",
+        claim_type=f"requirement:{check_type}",
+        evidence_path=file_path,
+        evidence_detail=f"Key '{key_path}' = {actual_val}. Requirement: {compare_desc}. VIOLATED.",
+        severity="high",
     )
 
 
@@ -361,55 +394,91 @@ def _check_file_absent(req: dict, state: Optional[RepoState]) -> VerificationRes
 
 
 def _check_dependency(req: dict, evidence: EvidenceSet) -> VerificationResult:
-    """Check dependency_present / dependency_absent requirement."""
+    """
+    Check dependency_present / dependency_absent requirement.
+
+    Checks the FULL lockfile content, not just recent diffs. This prevents
+    false VERIFIED when a prohibited package was added in a previous session.
+
+    If no lockfile evidence is available, returns UNVERIFIED (not VERIFIED) —
+    absence of evidence is not evidence of absence.
+    """
     pkg = req.get("package", "").lower()
     text = req.get("text", "")
     check_type = req.get("check_type", "")
+    pkg_norm = _normalize_pkg(pkg)
 
-    # Check all lockfile changes
+    # Check full lockfile content first (most reliable)
+    if evidence.full_lockfile_packages:
+        for lockfile_path, entries in evidence.full_lockfile_packages.items():
+            for entry in entries:
+                if _normalize_pkg(entry) == pkg_norm:
+                    if check_type == "dependency_absent":
+                        return VerificationResult(
+                            status=VerificationStatus.CONTRADICTED,
+                            claim_text=text,
+                            claim_type=f"requirement:{check_type}",
+                            evidence_path=lockfile_path,
+                            evidence_detail=f"Prohibited package '{pkg}' is present in lockfile: {entry}",
+                            severity="high",
+                        )
+                    else:  # dependency_present
+                        return VerificationResult(
+                            status=VerificationStatus.VERIFIED,
+                            claim_text=text,
+                            claim_type=f"requirement:{check_type}",
+                            evidence_path=lockfile_path,
+                            evidence_detail=f"Required package '{pkg}' is present: {entry} ✓",
+                            severity="low",
+                        )
+
+        # Package not found in any lockfile — full content was readable
+        if check_type == "dependency_absent":
+            paths = ", ".join(evidence.full_lockfile_packages.keys())
+            return VerificationResult(
+                status=VerificationStatus.VERIFIED,
+                claim_text=text,
+                claim_type=f"requirement:{check_type}",
+                evidence_path=None,
+                evidence_detail=f"Package '{pkg}' not found in full lockfile content. ✓ ({paths})",
+                severity="low",
+            )
+        else:  # dependency_present — package not found
+            return VerificationResult(
+                status=VerificationStatus.CONTRADICTED,
+                claim_text=text,
+                claim_type=f"requirement:{check_type}",
+                evidence_path=None,
+                evidence_detail=f"Required package '{pkg}' not found in any lockfile.",
+                severity="high",
+            )
+
+    # No full lockfile content available — fall back to diff-only check with explicit caveat
+    # This covers the case where find_evidence was not used (e.g., manually constructed EvidenceSet)
     for lc in evidence.lockfile_changes:
         all_entries = lc.added + lc.removed + lc.changed
         for entry in all_entries:
-            if pkg in entry.lower():
+            if _normalize_pkg(entry) == pkg_norm:
                 if check_type == "dependency_absent":
                     return VerificationResult(
                         status=VerificationStatus.CONTRADICTED,
                         claim_text=text,
                         claim_type=f"requirement:{check_type}",
                         evidence_path=lc.path,
-                        evidence_detail=f"Prohibited package '{pkg}' found in lockfile: {entry}",
+                        evidence_detail=f"Prohibited package '{pkg}' found in lockfile diff: {entry}",
                         severity="high",
                     )
 
-    if check_type == "dependency_absent":
-        return VerificationResult(
-            status=VerificationStatus.VERIFIED,
-            claim_text=text,
-            claim_type=f"requirement:{check_type}",
-            evidence_path=None,
-            evidence_detail=f"Package '{pkg}' not found in lockfile changes. ✓",
-            severity="low",
-        )
-
-    # dependency_present
-    for lc in evidence.lockfile_changes:
-        for entry in lc.added:
-            if pkg in entry.lower():
-                return VerificationResult(
-                    status=VerificationStatus.VERIFIED,
-                    claim_text=text,
-                    claim_type=f"requirement:{check_type}",
-                    evidence_path=lc.path,
-                    evidence_detail=f"Required package '{pkg}' found: {entry}",
-                    severity="low",
-                )
-
+    # No lockfile evidence at all — cannot make a definitive claim
     return VerificationResult(
         status=VerificationStatus.UNVERIFIED,
         claim_text=text,
         claim_type=f"requirement:{check_type}",
         evidence_path=None,
-        evidence_detail=f"Package '{pkg}' not found in lockfile changes.",
+        evidence_detail=(
+            f"No lockfile evidence available for package '{pkg}'. "
+            "Run `credence inspect` from the project root to discover lockfiles."
+        ),
         severity="medium",
     )
 
@@ -420,7 +489,9 @@ def check_all_requirements(
     state: Optional[RepoState] = None,
 ) -> list[VerificationResult]:
     """Load and check all active requirements. Returns sorted results."""
-    reqs = load_requirements(repo_path)
+    from .integrity import _load_requirements_trusted
+    trusted = _load_requirements_trusted(repo_path)
+    reqs = trusted.requirements
     if not reqs:
         return []
     results = []

@@ -3,16 +3,17 @@ credence/hooks.py
 =================
 Claude Code PreToolUse hook for automatic epistemic enforcement.
 
-When configured in .claude/settings.json, this script intercepts every
-Write/Edit/Bash/NotebookEdit tool call and checks whether its arguments
-overlap with any unverified constraint in the Credence registry.
+Enforcement policy (VERIFICATION_CONTRACT.md §4):
+  BLOCK   — CONTRADICTED against an enforced requirement (exit 2 + JSON deny)
+  BLOCK   — a change to a protected file that cannot be evaluated (verdict UNEVALUABLE)
+  WARN    — registry word-overlap with unverified constraints (exit 0 + additionalContext)
+  ALLOW   — no overlap and no requirement contradiction (exit 0, silent)
 
-If overlap is found (≥2 non-stopword terms), the hook exits non-zero and
-Claude Code blocks the tool call — printing a warning to the user instead.
-
-This converts Credence from advisory to enforcing: the model cannot write
-code or run commands that embed unverified values without explicit user
-confirmation, regardless of whether the model called credence_gate itself.
+For Write, Edit and MultiEdit the hook reconstructs the resulting file content
+and checks it against trusted requirements. Bash and NotebookEdit are not
+interpreted: if they name a protected file (one an approved enforced requirement
+names) they are blocked as unevaluable; otherwise only the advisory registry
+overlap runs. See CURRENT_CAPABILITY_MATRIX / KNOWN_LIMITATIONS for the boundary.
 
 Setup (add to your project's .claude/settings.json):
 ------------------------------------------------------
@@ -20,11 +21,12 @@ Setup (add to your project's .claude/settings.json):
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|Bash|NotebookEdit",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -m credence.hooks"
+            "command": "python3 -m credence.hooks",
+            "onFailure": "block"
           }
         ]
       }
@@ -35,12 +37,11 @@ Setup (add to your project's .claude/settings.json):
 The hook reads the tool call from stdin as JSON (Claude Code hook protocol).
 Session id and registry path are resolved by credence._resolve, exactly as the
 observer does: CREDENCE_SESSION_ID if set, else Claude Code's payload session_id,
-else an id derived from the working directory. A constraint that states a number
-blocks only when that number appears in the tool call (value-level match).
+else an id derived from the working directory.
 
 Exit codes:
-  0  — proceed (no unverified constraint overlap)
-  2  — block  (overlapping unverified constraint found; warning printed to stderr)
+  0  — proceed (or warn only; model receives additionalContext when warnings exist)
+  2  — block   (requirement contradiction; JSON deny emitted to stdout)
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ import sys
 # Every gate fire is logged so false-positive rate can be measured.
 # Run `credence stats` to see signal quality from real usage.
 # ---------------------------------------------------------------------------
-_EVENTS_DIR  = os.path.expanduser("~/.credence")
+_EVENTS_DIR  = os.environ.get("CREDENCE_HOME") or os.path.expanduser("~/.credence")
 _EVENTS_FILE = os.path.join(_EVENTS_DIR, "events.jsonl")
 
 
@@ -68,7 +69,7 @@ def _log_event(event: dict) -> None:
         return
     try:
         os.makedirs(_EVENTS_DIR, exist_ok=True)
-        event["ts"] = datetime.datetime.utcnow().isoformat() + "Z"
+        event["ts"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         with open(_EVENTS_FILE, "a") as fh:
             fh.write(json.dumps(event) + "\n")
     except Exception:
@@ -148,85 +149,234 @@ def _flatten(obj, depth: int = 0) -> str:
     return str(obj)
 
 
+# Degradation messages collected during one hook run. stderr from a hook that
+# exits 0 is not reliably shown to the user, so they are also emitted as the
+# JSON ``systemMessage`` field, which Claude Code displays.
+_INACTIVE: list[str] = []
+_EMITTED: list[bool] = [False]
+
+
+def _print_json(out: dict) -> None:
+    if _INACTIVE:
+        out["systemMessage"] = "Credence enforcement inactive: " + "; ".join(_INACTIVE)[:300]
+    print(json.dumps(out))
+    _EMITTED[0] = True
+
+
+def _emit_warn(warnings: list[dict], tool_name: str, session_id: str) -> None:
+    """
+    Emit a non-blocking WARN to the model via hookSpecificOutput.additionalContext.
+
+    Claude Code hook protocol: exit 0 with JSON on stdout passes additionalContext
+    to the model alongside the tool result without blocking the action.
+    """
+    def _clean(s: str) -> str:
+        s = re.sub(r'^\[stale:[^\]]+\]\s*', '', s)
+        s = re.sub(r'^\[AI-generated:[^\]]+\]\s*', '', s)
+        return s
+
+    reasons = "; ".join(_clean(w["content"])[:80] for w in warnings[:3])
+    context = (
+        f"[credence WARN] {len(warnings)} unverified value(s) overlap this {tool_name} call. "
+        f"Values: {reasons}. "
+        "Verify before shipping (credence_constraints to see all pending). "
+        "This is advisory — the action is proceeding."
+    )
+    out = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": context,
+        }
+    }
+    _print_json(out)
+
+
+def _emit_block(receipts: list, tool_name: str, session_id: str) -> None:
+    """
+    Emit a BLOCK via hookSpecificOutput.permissionDecision = "deny".
+
+    Claude Code hook protocol: stdout JSON with permissionDecision "deny"
+    prevents the tool call. The permissionDecisionReason is shown to the model.
+    """
+    from credence.evaluator import format_receipt
+    formatted = "\n".join(format_receipt(r) for r in receipts if r.action == "BLOCK")
+    if all(r.verdict == "UNEVALUABLE" for r in receipts):
+        head = (f"credence: BLOCKED {tool_name} — this change touches a file protected by an "
+                "enforced requirement and could not be evaluated.")
+    else:
+        head = f"credence: BLOCKED {tool_name} — proposed content contradicts an enforced requirement."
+    reason = (
+        f"{head}\n{formatted}\n"
+        "Verify or correct the value, then retry. Use `credence verify` to see requirements."
+    )
+    # Exit code 2 makes Claude Code read the reason from stderr; keep the JSON too.
+    print(reason, file=sys.stderr)
+    out = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+    _print_json(out)
+
+
+def _warn_inactive(exc: BaseException, tool_name: str, session_id: str) -> None:
+    msg = f"{type(exc).__name__}: {exc}"
+    print(f"Credence enforcement inactive: {msg}", file=sys.stderr)
+    _INACTIVE.append(msg)
+    try:
+        _log_event({"event": "enforcement_inactive", "tool_name": tool_name,
+                    "session_id": session_id, "error": msg[:200]})
+    except Exception:
+        pass
+
+
 def main() -> int:
-    # --- Read hook payload from stdin (Claude Code protocol) ----------------
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
     except (json.JSONDecodeError, ValueError):
         payload = {}
+    rc = _main(payload)
+    if _INACTIVE and not _EMITTED[0]:
+        _print_json({})
+    try:
+        from credence import heartbeat
+        cwd = payload.get("cwd")
+        heartbeat.record("pre_hook", cwd if isinstance(cwd, str) and cwd else None,
+                         status="inactive" if _INACTIVE else "ok",
+                         detail="; ".join(_INACTIVE))
+    except Exception:
+        pass
+    return rc
+
+
+def _main(payload: dict) -> int:
 
     tool_name  = payload.get("tool_name", payload.get("name", "unknown"))
     tool_input = payload.get("tool_input", payload.get("input", {}))
     action_text = f"{tool_name} {_flatten(tool_input)}"
 
-    # --- Locate registry ----------------------------------------------------
+    # --- Locate registry and repo path -------------------------------------
     from credence._resolve import resolve_db_path, resolve_session_id
     db_path    = resolve_db_path(payload)
     session_id = resolve_session_id(payload)
+    # Same repository root as `credence approve` (project_root), so the approved
+    # snapshot is found even when Claude Code runs in a subdirectory.
+    from credence._resolve import project_root
+    cwd        = payload.get("cwd")
+    repo_path  = project_root(cwd if isinstance(cwd, str) and cwd else os.getcwd())
 
+    # --- Stage 3: requirement-based evaluation -----------------------------
+    # Run before registry overlap so BLOCK from a formal requirement takes
+    # precedence over any registry WARN on the same content.
+    tool_lower = tool_name.lower()
+    if tool_lower in ("write", "edit", "multiedit", "notebookedit", "bash"):
+        receipts = []
+        try:
+            from credence.evaluator import evaluate_action_safe
+            receipts, err = evaluate_action_safe("pre-action", tool_name, payload,
+                                                 session_id, repo_path)
+            if err and not receipts:
+                # Not a protected repo: never block on our own failure, but never
+                # fail silently either. (In a protected repo err comes with a BLOCK
+                # receipt whose reason says the evaluation failed.)
+                _warn_inactive(RuntimeError(err), tool_name, session_id)
+            elif err:
+                _log_event({"event": "evaluation_failed", "tool_name": tool_name,
+                            "session_id": session_id, "error": err[:200]})
+        except Exception as exc:
+            _warn_inactive(exc, tool_name, session_id)
+        try:
+            if receipts:
+                block_receipts = [r for r in receipts if r.action == "BLOCK"]
+                if block_receipts:
+                    _emit_block(block_receipts, tool_name, session_id)
+                    _log_event({
+                        "event":      "block",
+                        "tool_name":  tool_name,
+                        "session_id": session_id,
+                        "source":     "requirement",
+                        "blocked_by": [
+                            {"id": r.requirement_id, "verdict": r.verdict, "scope": r.scope_note[:80]}
+                            for r in block_receipts[:3]
+                        ],
+                    })
+                    return 2  # non-zero → Claude Code blocks the tool call
+                # Warn receipts (CONTRADICTED+non-enforced, UNVERIFIED+enforced)
+                warn_receipts = [r for r in receipts if r.action == "WARN"]
+                for r in warn_receipts:
+                    if r.verdict == "INTEGRITY_ERROR":
+                        # Degraded state: tell the user too, not only the model.
+                        _INACTIVE.append("requirements.json unreadable (advisory, no approved snapshot)")
+                if warn_receipts:
+                    warnings = [
+                        {"content": r.scope_note or r.requirement_text, "constraint_id": r.requirement_id}
+                        for r in warn_receipts
+                    ]
+                    _emit_warn(warnings, tool_name, session_id)
+                    _log_event({
+                        "event":      "warn",
+                        "tool_name":  tool_name,
+                        "session_id": session_id,
+                        "source":     "requirement",
+                        "warned_by": [r.requirement_id for r in warn_receipts[:3]],
+                    })
+        except Exception as exc:
+            _warn_inactive(exc, tool_name, session_id)
+
+    # --- Registry overlap check (advisory WARN only) -----------------------
     if not os.path.exists(db_path):
-        # No registry → nothing can be unverified → pass through
         return 0
 
     try:
         from credence.registry import CredenceRegistry
-        registry   = CredenceRegistry(db_path)
-        uncertain  = registry.list_uncertain(session_id)
+        from credence._resolve import resolve_scope_id
+        registry  = CredenceRegistry(db_path)
+        # Same visibility contract as the MCP tools: this session OR this repository.
+        uncertain = registry.list_open(session_id, resolve_scope_id(repo_path))
     except Exception:
-        # Registry unavailable → pass through silently
         return 0
 
     if not uncertain:
+        _log_event({"event": "allow", "tool_name": tool_name, "session_id": session_id,
+                    "constraints": 0})
         return 0
 
-    # --- Overlap check -------------------------------------------------------
-    blocking = []
-
+    # --- Overlap detection --------------------------------------------------
+    overlapping = []
     for c in uncertain:
         matched, evidence = _matches(c.get("content", ""), action_text)
         if matched:
-            blocking.append({
+            overlapping.append({
                 "constraint_id": c["constraint_id"],
                 "content":       c["content"][:120],
                 "overlap":       evidence,
                 "zone":          c.get("zone", "UNKNOWN"),
             })
 
-    if not blocking:
-        _log_event({
-            "event":       "allow",
-            "tool_name":   tool_name,
-            "session_id":  session_id,
-            "constraints": len(uncertain),
-        })
+    if not overlapping:
+        _log_event({"event": "allow", "tool_name": tool_name, "session_id": session_id,
+                    "constraints": len(uncertain)})
         return 0
 
-    # --- Block and warn ------------------------------------------------------
-    def _clean(s: str) -> str:
-        import re as _re
-        s = _re.sub(r'^\[stale:[^\]]+\]\s*', '', s)
-        s = _re.sub(r'^\[AI-generated:[^\]]+\]\s*', '', s)
-        return s
-    reasons = " | ".join(_clean(b["content"])[:100] for b in blocking[:2])
-    lines = [
-        f"credence: blocked {tool_name} — {len(blocking)} unverified value(s)",
-        f"  → {reasons}",
-        "  Verify first, then retry. Use credence_constraints to see all pending.",
-    ]
-    print("\n".join(lines), file=sys.stderr)
+    # Registry overlap is WARN only (VERIFICATION_CONTRACT §4): exit 0 with
+    # additionalContext so the model is informed but the action proceeds.
+    _emit_warn(overlapping, tool_name, session_id)
 
     _log_event({
-        "event":      "block",
+        "event":      "warn",
         "tool_name":  tool_name,
         "session_id": session_id,
-        "blocked_by": [
+        "source":     "registry_overlap",
+        "warned_by": [
             {"id": b["constraint_id"][:12], "content": b["content"][:80], "overlap": b["overlap"]}
-            for b in blocking[:3]
+            for b in overlapping[:3]
         ],
-        "feedback":   None,   # filled in by `credence feedback 1|2|3`
+        "feedback": None,
     })
-    return 2   # non-zero → Claude Code blocks the tool call
+    return 0  # WARN — do not block
 
 
 if __name__ == "__main__":

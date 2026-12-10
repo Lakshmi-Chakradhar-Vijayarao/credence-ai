@@ -67,6 +67,92 @@ CREATE INDEX IF NOT EXISTS idx_events_type       ON constraint_events(event_type
 """
 
 
+class _Result:
+    """Materialised statement result: the rows were fetched while the lock was held."""
+    __slots__ = ("_rows", "_i", "rowcount", "lastrowid", "description")
+
+    def __init__(self, cur):
+        self._rows = cur.fetchall() if cur.description is not None else []
+        self._i = 0
+        self.rowcount, self.lastrowid, self.description = cur.rowcount, cur.lastrowid, cur.description
+
+    def fetchone(self):
+        if self._i >= len(self._rows):
+            return None
+        self._i += 1
+        return self._rows[self._i - 1]
+
+    def fetchall(self):
+        rest, self._i = self._rows[self._i:], len(self._rows)
+        return rest
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _SerializedConnection:
+    """One sqlite3 connection shared by threads (the MCP server keeps a single
+    registry). Every statement runs under one re-entrant lock and its rows are
+    fetched before the lock is released, so threads never drive the connection
+    at the same time. (Unlocked reads, e.g. the per-session count in register(),
+    raised sqlite3.InterfaceError and lost rows under concurrency.)"""
+
+    def __init__(self, conn, lock):
+        self._c, self._lock = conn, lock
+
+    def execute(self, *a):
+        with self._lock:
+            return _Result(self._c.execute(*a))
+
+    def executemany(self, *a):
+        with self._lock:
+            return _Result(self._c.executemany(*a))
+
+    def executescript(self, *a):
+        with self._lock:
+            return _Result(self._c.executescript(*a))
+
+    def commit(self):
+        with self._lock:
+            self._c.commit()
+
+    def rollback(self):
+        with self._lock:
+            self._c.rollback()
+
+    def close(self):
+        with self._lock:
+            self._c.close()
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    def __setattr__(self, name, value):
+        if name in ("_c", "_lock"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._c, name, value)
+
+
+def ts_strictly_after(a: Optional[str], b: Optional[str]) -> bool:
+    """True when ISO timestamp ``a`` is strictly later than ``b``.
+
+    Parsed, not string-compared (isoformat drops the fraction when microsecond == 0).
+    Equal or unparseable timestamps fail closed (False)."""
+    if not a or not b:
+        return False
+    from datetime import datetime, timezone
+    try:
+        da, db = datetime.fromisoformat(a), datetime.fromisoformat(b)
+        if da.tzinfo is None:
+            da = da.replace(tzinfo=timezone.utc)
+        if db.tzinfo is None:
+            db = db.replace(tzinfo=timezone.utc)
+        return da > db
+    except (ValueError, TypeError):
+        return False
+
+
 class CredenceRegistry:
     """
     Persistent cross-session store for uncertain epistemic constraints.
@@ -81,9 +167,12 @@ class CredenceRegistry:
     """
 
     def __init__(self, db_path: str = "epistemic_registry.db"):
+        from credence._resolve import assert_test_isolation
+        assert_test_isolation(db_path)
         self._db_path = db_path
         self._write_lock = threading.RLock()  # reentrant — register() holds it across nested calls
-        self._conn    = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn    = _SerializedConnection(
+            sqlite3.connect(db_path, check_same_thread=False), self._write_lock)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._migrate()
@@ -136,9 +225,36 @@ class CredenceRegistry:
             self._conn.execute(
                 "ALTER TABLE constraints ADD COLUMN source_url TEXT"
             )
+        # scope_id: repository the row was observed in (hash of repo root).
+        # Separate from project_id, which holds the user-chosen memory snapshot name.
+        if "scope_id" not in cols:
+            self._conn.execute(
+                "ALTER TABLE constraints ADD COLUMN scope_id TEXT"
+            )
+        # verification_basis: how verified=1 was established.
+        #   canonical       — deterministic verifier checked inspectable evidence
+        #   human_attested  — interactive confirmation, or text from a captured user prompt
+        #   NULL            — legacy / direct library call (basis not recorded)
+        # proposed_*: evidence an agent supplied without attestation; verified stays 0.
+        for col in ("verification_basis", "proposed_value", "proposed_evidence", "proposed_by"):
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE constraints ADD COLUMN {col} TEXT")
+        # Hashes (never raw text) of prompts captured by the UserPromptSubmit observer,
+        # so a later confirmation can be checked against what the user actually typed.
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_prompt_hashes (
+                scope_id    TEXT NOT NULL,
+                text_hash   TEXT NOT NULL,
+                created_at  TEXT NOT NULL,
+                PRIMARY KEY (scope_id, text_hash)
+            )
+        """)
         # Create project index if it doesn't exist
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_project ON constraints(project_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scope ON constraints(scope_id)"
         )
         # marker_events table — passive flywheel data collection (Phase 1)
         self._conn.execute("""
@@ -204,6 +320,7 @@ class CredenceRegistry:
         ttl_turns:        Optional[int] = None,
         constraint_type:  str   = "observation",
         source_url:       Optional[str] = None,
+        scope_id:         Optional[str] = None,
     ) -> str:
         """
         Register an uncertain constraint. Returns constraint_id (12-char hash).
@@ -219,6 +336,8 @@ class CredenceRegistry:
                           One of: observation, vendor_claim, estimate, assumption,
                           compliance, performance, config.
         """
+        from credence.redact import redact
+        content = redact(content) or content
         j_score = max(0.0, min(1.0, float(j_score)))
         zone = zone if zone in ("HIGH", "MEDIUM", "LOW") else "MEDIUM"
         # Per-session cap: prevents unbounded DB growth from spammy agents.
@@ -227,10 +346,12 @@ class CredenceRegistry:
         existing_count = self._conn.execute(
             "SELECT COUNT(*) FROM constraints WHERE session_id=?", (session_id,)
         ).fetchone()[0]
+        # Scoped rows get a per-repository id so the same text in two repositories
+        # is two records, not one record silently owned by whichever came first.
+        cid = self._content_id(content if scope_id is None else f"{scope_id}\x00{content}")
         if existing_count >= _MAX_PER_SESSION:
             # Return a stable sentinel ID so callers don't blow up; just don't insert.
-            return self._content_id(content)
-        cid = self._content_id(content)
+            return cid
         now = self._now()
         expires_at = None
         if ttl_turns is not None:
@@ -242,11 +363,11 @@ class CredenceRegistry:
                 INSERT OR IGNORE INTO constraints
                   (constraint_id, content, session_id, j_score, zone,
                    verified, verified_value, registered_at_turn, source, expires_at,
-                   created_at, updated_at, constraint_type, source_url)
-                VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?)
+                   created_at, updated_at, constraint_type, source_url, scope_id)
+                VALUES (?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (cid, content, session_id, round(j_score, 4), zone,
-                 turn_idx, source, expires_at, now, now, ctype, source_url),
+                 turn_idx, source, expires_at, now, now, ctype, source_url, scope_id),
             )
             self._conn.commit()
             if cursor.rowcount > 0:
@@ -296,6 +417,9 @@ class CredenceRegistry:
           verify        — constraint confirmed by user
           contradict    — new claim contradicts this constraint
         """
+        if notes:
+            from credence.redact import redact
+            notes = redact(notes)
         with self._write_lock:
             self._conn.execute(
                 """
@@ -345,9 +469,14 @@ class CredenceRegistry:
         verified_value: str,
         evidence:       str = "",
         source:         str = "user",
+        basis:          Optional[str] = None,
     ) -> dict:
         """
         Mark a constraint as verified with its confirmed factual value.
+
+        ``basis`` records how verification was established ("canonical" or
+        "human_attested"). Agent-facing surfaces must not call this with an
+        unattested agent-supplied string; they call ``propose`` instead.
 
         Args:
             constraint_id:  Constraint to verify.
@@ -361,16 +490,21 @@ class CredenceRegistry:
 
         Returns the updated row dict, or {"error": ...} if not found.
         """
+        from credence.redact import redact
+        if basis not in (None, "canonical", "human_attested"):
+            raise ValueError(f"invalid verification basis: {basis!r}")
+        verified_value = redact(verified_value) or verified_value
+        evidence = redact(evidence) or evidence
         now = self._now()
         with self._write_lock:
             cursor = self._conn.execute(
                 """
                 UPDATE constraints
                    SET verified=1, verified_value=?, validation_status='verified',
-                       verified_by=?, verified_evidence=?, updated_at=?
+                       verified_by=?, verified_evidence=?, verification_basis=?, updated_at=?
                  WHERE constraint_id=?
                 """,
-                (verified_value, source, evidence[:500] if evidence else "", now, constraint_id),
+                (verified_value, source, evidence[:500] if evidence else "", basis, now, constraint_id),
             )
             self._conn.commit()
         if cursor.rowcount == 0:
@@ -378,7 +512,9 @@ class CredenceRegistry:
         row = self._conn.execute(
             "SELECT * FROM constraints WHERE constraint_id=?", (constraint_id,)
         ).fetchone()
-        audit_note = f"source={source} | evidence={evidence[:200] if evidence else '(none provided)'} | confirmed_value={verified_value[:100]}"
+        audit_note = (f"source={source} | basis={basis or 'not recorded'} | "
+                      f"evidence={evidence[:200] if evidence else '(none provided)'} | "
+                      f"confirmed_value={verified_value[:100]}")
         self.log_event(constraint_id, "verify", notes=audit_note)
         return self._row_to_dict(row)
 
@@ -487,6 +623,48 @@ class CredenceRegistry:
                     pass
             result.append(d)
         return result
+
+    def list_open(self, session_id: str | None, scope_id: str | None,
+                  current_turn: int = 0) -> list[dict]:
+        """Unverified and DISPUTED constraints visible to a caller in this context.
+
+        Context contract (hooks and MCP tools alike): a claim is visible if it
+        belongs to the caller's session OR to the caller's repository scope.
+        The hooks key rows by Claude Code's payload session id; the MCP tools
+        receive whatever session id the agent passes. Scope is the shared key,
+        so the two paths see the same open claims. Cross-session memory copies
+        are excluded from the scope half (they duplicate an original row).
+        """
+        seen: set[str] = set()
+        out: list[dict] = []
+        rows = self.list_uncertain(session_id, current_turn) if session_id else []
+        if scope_id:
+            scoped = self._conn.execute(
+                """
+                SELECT * FROM constraints
+                 WHERE scope_id=? AND source != 'cross_session_memory'
+                   AND (verified=0 OR validation_status='disputed')
+                 ORDER BY
+                   CASE WHEN validation_status='disputed' THEN 0 ELSE 1 END,
+                   created_at DESC
+                """,
+                (scope_id,),
+            ).fetchall()
+            for r in scoped:
+                d = self._row_to_dict(r)
+                exp = d.get("expires_at")
+                if exp is not None:
+                    try:
+                        if current_turn > int(exp):
+                            continue
+                    except (ValueError, TypeError):
+                        pass
+                rows.append(d)
+        for d in rows:
+            if d["constraint_id"] not in seen:
+                seen.add(d["constraint_id"])
+                out.append(d)
+        return out
 
     def get_all(self, session_id: str) -> list[dict]:
         """Return all constraints for a session (verified and unverified)."""
@@ -1091,6 +1269,10 @@ class CredenceRegistry:
             "updated_at":         row["updated_at"],
             "constraint_type":    row["constraint_type"] if "constraint_type" in keys else "observation",
             "source_url":         row["source_url"]       if "source_url"       in keys else None,
+            "verified_by":        row["verified_by"]      if "verified_by"      in keys else None,
+            "verification_basis": row["verification_basis"] if "verification_basis" in keys else None,
+            "proposed_value":     row["proposed_value"]   if "proposed_value"   in keys else None,
+            "proposed_evidence":  row["proposed_evidence"] if "proposed_evidence" in keys else None,
         }
 
     @staticmethod
@@ -1261,6 +1443,171 @@ class CredenceRegistry:
             (project_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_scoped_constraints(self, scope_id: str) -> list[dict]:
+        """Constraints observed in this repository. Excludes cross-session memory
+        copies, which duplicate an original row."""
+        rows = self._conn.execute(
+            "SELECT * FROM constraints WHERE scope_id=? AND source != 'cross_session_memory' "
+            "ORDER BY created_at DESC",
+            (scope_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_unscoped(self) -> int:
+        """Rows written before repository scoping existed; not attributable to any project."""
+        return self._conn.execute(
+            "SELECT COUNT(*) FROM constraints WHERE scope_id IS NULL"
+        ).fetchone()[0]
+
+    def get_constraint(self, constraint_id: str) -> Optional[dict]:
+        row = self._conn.execute(
+            "SELECT * FROM constraints WHERE constraint_id=?", (constraint_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def accept_provisional(self, constraint_id: str, reason: str) -> dict:
+        """Record that the developer chose to proceed without establishing the claim.
+        Never sets verified: an accepted risk is not an established fact."""
+        with self._write_lock:
+            cursor = self._conn.execute(
+                "UPDATE constraints SET validation_status='provisional', updated_at=? "
+                "WHERE constraint_id=? AND verified=0",
+                (self._now(), constraint_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            row = self.get_constraint(constraint_id)
+            if row is None:
+                return {"error": f"constraint_id '{constraint_id}' not found"}
+            return {"error": f"constraint_id '{constraint_id}' is already verified"}
+        self.log_event(constraint_id, "accept_provisional", notes=f"reason={reason[:200]}")
+        return self.get_constraint(constraint_id)  # type: ignore[return-value]
+
+    def reopen(self, constraint_id: str, reason: str) -> dict:
+        """Return a verified or provisionally accepted constraint to unverified.
+        The prior verification stays in the event log."""
+        with self._write_lock:
+            cursor = self._conn.execute(
+                "UPDATE constraints SET verified=0, validation_status='unverified', updated_at=? "
+                "WHERE constraint_id=?",
+                (self._now(), constraint_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            return {"error": f"constraint_id '{constraint_id}' not found"}
+        self.log_event(constraint_id, "reopen", notes=f"reason={reason[:200]}")
+        return self.get_constraint(constraint_id)  # type: ignore[return-value]
+
+    def delete_scope(self, scope_id: str) -> int:
+        """Delete every row observed in one repository (explicit user request only)."""
+        with self._write_lock:
+            ids = [r[0] for r in self._conn.execute(
+                "SELECT constraint_id FROM constraints WHERE scope_id=?", (scope_id,))]
+            for cid in ids:
+                self._conn.execute("DELETE FROM constraint_events WHERE constraint_id=?", (cid,))
+            n = self._conn.execute("DELETE FROM constraints WHERE scope_id=?", (scope_id,)).rowcount
+            self._conn.execute("DELETE FROM user_prompt_hashes WHERE scope_id=?", (scope_id,))
+            self._conn.commit()
+        return n
+
+    def propose(self, constraint_id: str, value: str, evidence: str, proposed_by: str,
+                basis: str = "agent_proposed") -> dict:
+        """Attach evidence without verifying. verified stays 0.
+
+        basis: 'agent_proposed' (the agent supplied it) or 'user_unnamed' (the
+        user confirmed a value without naming which claim it belongs to)."""
+        from credence.redact import redact
+        if basis not in ("agent_proposed", "user_unnamed"):
+            raise ValueError(f"unknown proposal basis {basis!r}")
+        with self._write_lock:
+            cursor = self._conn.execute(
+                "UPDATE constraints SET proposed_value=?, proposed_evidence=?, proposed_by=?, "
+                "verified_by=CASE WHEN verified=1 THEN verified_by ELSE ? END, "
+                "updated_at=? WHERE constraint_id=?",
+                (redact(value) or value, (redact(evidence) or evidence or "")[:500],
+                 proposed_by, basis, self._now(), constraint_id),
+            )
+            self._conn.commit()
+        if cursor.rowcount == 0:
+            return {"error": f"constraint_id '{constraint_id}' not found"}
+        self.log_event(constraint_id, "propose",
+                       notes=f"by={proposed_by} | value={(value or '')[:100]} | evidence={(evidence or '')[:200]}")
+        return self.get_constraint(constraint_id)  # type: ignore[return-value]
+
+    # -- captured user prompts (hash only) -----------------------------------
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        return " ".join(text.lower().split())
+
+    @classmethod
+    def prompt_units(cls, text: str) -> list[str]:
+        """The full prompt plus each sentence/line, normalised."""
+        units = [cls._norm(text)]
+        units += [cls._norm(u) for u in re.split(r"(?<=[.!?])\s+|\n+", text) if u.strip()]
+        return [u for u in dict.fromkeys(units) if u]
+
+    def record_user_prompt(self, text: str, scope_id: Optional[str]) -> None:
+        scope = scope_id or ""
+        now = self._now()
+        with self._write_lock:
+            for u in self.prompt_units(text):
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO user_prompt_hashes (scope_id, text_hash, created_at) "
+                    "VALUES (?, ?, ?)",
+                    (scope, hashlib.sha256(u.encode()).hexdigest(), now),
+                )
+            # Bounded retention: keep the most recent 2000 hashes per scope.
+            self._conn.execute(
+                "DELETE FROM user_prompt_hashes WHERE scope_id=? AND text_hash NOT IN ("
+                " SELECT text_hash FROM user_prompt_hashes WHERE scope_id=? "
+                " ORDER BY created_at DESC LIMIT 2000)",
+                (scope, scope),
+            )
+            self._conn.commit()
+
+    def attested_units_after(self, text: str, scope_id: Optional[str], after: Optional[str],
+                             max_age_hours: float = 24.0) -> list[str]:
+        """Like ``attested_units``, but only prompts captured strictly after ``after``.
+
+        A prompt can attest a claim only if the user typed it after the claim
+        existed. The message that stated the claim is captured before the claim is
+        registered, so it can never confirm that claim."""
+        units = self.attested_units(text, scope_id, max_age_hours)
+        if not after:
+            return units
+        out = []
+        for u in units:
+            row = self._conn.execute(
+                "SELECT created_at FROM user_prompt_hashes WHERE scope_id=? AND text_hash=?",
+                (scope_id or "", hashlib.sha256(u.encode()).hexdigest()),
+            ).fetchone()
+            if row and ts_strictly_after(row[0], after):
+                out.append(u)
+        return out
+
+    def prompt_captured_at(self, unit: str, scope_id: Optional[str]) -> Optional[str]:
+        """Capture time of a user prompt unit (normalised here, as when recorded)."""
+        row = self._conn.execute(
+            "SELECT created_at FROM user_prompt_hashes WHERE scope_id=? AND text_hash=?",
+            (scope_id or "", hashlib.sha256(self._norm(unit).encode()).hexdigest()),
+        ).fetchone()
+        return row[0] if row else None
+
+    def attested_units(self, text: str, scope_id: Optional[str], max_age_hours: float = 24.0) -> list[str]:
+        """Parts of ``text`` that match a prompt the observer captured from the user."""
+        import datetime as _dt
+        cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=max_age_hours)).strftime("%Y-%m-%dT%H:%M:%S")
+        out = []
+        for u in self.prompt_units(text):
+            row = self._conn.execute(
+                "SELECT 1 FROM user_prompt_hashes WHERE scope_id=? AND text_hash=? AND created_at >= ?",
+                (scope_id or "", hashlib.sha256(u.encode()).hexdigest(), cutoff),
+            ).fetchone()
+            if row:
+                out.append(u)
+        return out
 
     @staticmethod
     def _content_id(content: str) -> str:

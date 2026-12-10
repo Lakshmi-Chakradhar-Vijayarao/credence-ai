@@ -27,6 +27,20 @@ import time
 import json
 import re
 import argparse
+import tempfile
+
+# ── Isolation (before .env and before any credence import) ────────────────────
+# Run directly, this script used to open ./epistemic_registry.db through the MCP
+# server singleton and write test claims into the live registry. Unless a test
+# harness has already set up a sandbox (CREDENCE_TEST_ROOT), create one here.
+if not os.environ.get("CREDENCE_TEST_ROOT"):
+    _SANDBOX = tempfile.mkdtemp(prefix="credence-legacy-tests-")
+    os.environ["HOME"] = _SANDBOX
+    os.environ["CREDENCE_HOME"] = os.path.join(_SANDBOX, ".credence")
+    os.environ["CREDENCE_DB"] = os.path.join(_SANDBOX, "epistemic_registry.db")
+    os.environ["CREDENCE_TEST_ROOT"] = _SANDBOX
+    for _k in ("CREDENCE_DB_PATH", "CREDENCE_REGISTRY_PATH", "CREDENCE_SESSION_ID"):
+        os.environ.pop(_k, None)
 
 # ── Load .env if present ──────────────────────────────────────────────────────
 _ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
@@ -1882,10 +1896,16 @@ try:
           cid_ue.get("source_type") == "user_estimate")
 
     # --- S27-L: credence_autoverify — detects confirmation and verifies match ---
-    av_hit = credence_autoverify(
-        "Actually I just checked — the token expires after 3600 seconds confirmed.",
-        _S27_SID,
-    )
+    # Stage 6: text the agent relays only verifies if the observer captured it
+    # from the user's own prompt; otherwise it is recorded as proposed evidence.
+    _s27_text = "Actually I just checked — the token expires after 3600 seconds confirmed."
+    av_unattested = credence_autoverify(_s27_text, _S27_SID)
+    check("S27-L0 credence_autoverify on agent-supplied text → proposed only, 0 verified",
+          av_unattested["verified_count"] == 0 and len(av_unattested.get("proposed_ids", [])) >= 1,
+          f"result={av_unattested}")
+    import credence.mcp_server as _ms27
+    _ms27._get_registry().record_user_prompt(_s27_text, _ms27._scope_id())
+    av_hit = credence_autoverify(_s27_text, _S27_SID)
     check("S27-L credence_autoverify detects confirmation signal",
           av_hit["verified_count"] >= 1,
           f"verified_count={av_hit['verified_count']}, msg={av_hit['message']}")
@@ -1948,7 +1968,18 @@ try:
     # --- S28-B: credence_audit — reflects registered + verified events ---
     credence_register("API rate limit is 50 req/min", _S28_SID, source_type="vendor_claim")
     r_exp = credence_register("token expiry 3600 seconds", _S28_SID, source_type="user_estimate")
-    credence_verify(r_exp["constraint_id"], "3600s per vendor docs", _S28_SID)
+    _v28 = credence_verify(r_exp["constraint_id"], "Confirmed: 3600s per vendor docs", _S28_SID)
+    check("S28-A2 credence_verify with agent-supplied text → proposed, not verified",
+          _v28.get("status") == "proposed" and not _v28.get("verified"), f"result={_v28}")
+    import credence.mcp_server as _ms28
+    # A user confirmation that carries the value but not the subject verifies nothing.
+    _ms28._get_registry().record_user_prompt("Confirmed: 3600s per vendor docs", _ms28._scope_id())
+    _v28b = credence_verify(r_exp["constraint_id"], "Confirmed: 3600s per vendor docs", _S28_SID)
+    check("S28-A3 user confirmation naming no subject → not verified",
+          not _v28b.get("verified") and _v28b.get("basis") == "user_unnamed", f"result={_v28b}")
+    _ms28._get_registry().record_user_prompt("Confirmed: token expiry is 3600s per vendor docs",
+                                             _ms28._scope_id())
+    credence_verify(r_exp["constraint_id"], "Confirmed: token expiry is 3600s per vendor docs", _S28_SID)
     a = credence_audit(_S28_SID)
     check("S28-B credence_audit shows 2 constraints, 1 verified",
           a["constraint_count"] == 2 and a["verified_count"] == 1
@@ -2664,9 +2695,24 @@ class StripeClient:
         code_to_scan = '```python\nRATE_LIMIT = 100\n```'
         annotated, hits = _scan_output(code_to_scan, reg2, "s32_ann", turn=0)
 
-        check("S32-D1 self_probe source annotated with AI-generated tier",
-              any("AI-generated" in h.get("line","") for h in hits),
-              f"hits={hits}")
+        # S32-D1 (revised 2026-12-09). The old assertion required the text
+        # "AI-generated" in the displayed annotation line. Commit 928154a
+        # ("strip [stale:/AI-generated:] prefix from annotations") removed that
+        # label from the *display* on purpose; CLAUDE.md documents two display
+        # tiers ([stale] / [unverified]). The origin is still kept in the data:
+        # the stored content keeps the "[AI-generated:...]" prefix and
+        # source="self_probe". The revised check asserts both: current display
+        # contract, and preserved provenance. (Old assertion could never pass.)
+        _d1_code = [h for h in hits if h.get("source") == "code"]
+        _d1_row = reg2.get_constraint(_d1_code[0]["constraint_id"]) if _d1_code else None
+        check("S32-D1 self_probe value: one [unverified] annotation, origin kept in data",
+              len(hits) == 1 and len(_d1_code) == 1   # old scan recorded the code line twice
+              and _d1_code[0]["line"].count("⚠ CREDENCE[unverified]") == 1
+              and "⚠ ⚠" not in annotated
+              and "[AI-generated:" not in annotated
+              and _d1_row is not None and _d1_row["source"] == "self_probe"
+              and _d1_row["content"].startswith("[AI-generated:rate_limit]"),
+              f"hits={hits} row={_d1_row}")
 
     finally:
         _os.unlink(_ann_db)

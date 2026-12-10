@@ -1,4 +1,11 @@
 """
+RETIRED 2026-12-09 — not part of the supported validation workflow.
+Written for APIs removed in May 2026 (j_score, credence_score, credence_pre_compress,
+credence_unwrap, 22 MCP tools, TypeScript SDK build). Last result: 65 passed,
+75 failed, 5 skipped (research/audit/stress_full_results_2026-12-09.log).
+Still-relevant assertions were migrated to tests/unit/test_stress_migrated.py;
+inventory: research/audit/STRESS_SUITE_INVENTORY_2026-12-09.md. Kept for history.
+
 tests/stress_full.py — Comprehensive stress, integration, and edge-case tests.
 
 Covers the gaps the unit suite doesn't hit:
@@ -37,6 +44,18 @@ import re
 import argparse
 import threading
 import tempfile
+
+# Isolation: never touch the live registry or ~/.credence (see tests/conftest.py).
+# NOTE: this script targets APIs removed in May 2026 (j_score, credence_score,
+# credence_pre_compress, ...) and is not part of the supported test workflow.
+if not os.environ.get("CREDENCE_TEST_ROOT"):
+    _SANDBOX = tempfile.mkdtemp(prefix="credence-stress-tests-")
+    os.environ["HOME"] = _SANDBOX
+    os.environ["CREDENCE_HOME"] = os.path.join(_SANDBOX, ".credence")
+    os.environ["CREDENCE_DB"] = os.path.join(_SANDBOX, "epistemic_registry.db")
+    os.environ["CREDENCE_TEST_ROOT"] = _SANDBOX
+    for _k in ("CREDENCE_DB_PATH", "CREDENCE_REGISTRY_PATH", "CREDENCE_SESSION_ID"):
+        os.environ.pop(_k, None)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

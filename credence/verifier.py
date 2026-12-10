@@ -24,7 +24,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
-from .inspect import EvidenceSet, RepoState, TestArtifact
+from .inspect import EvidenceSet, RepoState, TestArtifact, _resolve_config_key
 
 
 # ---------------------------------------------------------------------------
@@ -37,6 +37,10 @@ class VerificationStatus(str, Enum):
     UNVERIFIED = "UNVERIFIED"
     STALE = "STALE"
     NOT_APPLICABLE = "NOT_APPLICABLE"
+    # Stage 2 additions (VERIFICATION_CONTRACT.md §3)
+    ABSTAIN = "ABSTAIN"                                   # provisional claim; allow + record
+    EXTERNALLY_UNVERIFIABLE = "EXTERNALLY_UNVERIFIABLE"   # vendor/behavioral; no local evidence
+    INTEGRITY_ERROR = "INTEGRITY_ERROR"                   # trusted snapshot unreadable
 
 
 @dataclass
@@ -46,6 +50,9 @@ class Claim:
     subject: str          # what the claim is about (e.g. "tests", "timeout", "httpx")
     value: Optional[str]  # the asserted value, if extractable
     raw_match: str        # the matched pattern that produced this claim
+    # Two-dimensional classification (Stage 2)
+    statement_role: str = "unknown"  # "factual"|"provisional"|"requirement"|"observed"|"unknown"
+    property_type: str = "unknown"   # "vendor"|"config"|"behavioral"|"dependency"|"test"|"unknown"
 
 
 @dataclass
@@ -56,6 +63,122 @@ class VerificationResult:
     evidence_path: Optional[str]  # path to the file that provided evidence
     evidence_detail: str          # human-readable explanation
     severity: str                 # "high" | "medium" | "low"
+    # Stage 2 additions — all have defaults for backward compatibility
+    scope_note: str = ""           # what the verdict does and does not establish
+    statement_role: str = "unknown"
+    property_type: str = "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: VerificationRequest, classification, and enforcement
+# ---------------------------------------------------------------------------
+
+@dataclass
+class VerificationRequest:
+    """
+    Canonical verification request (VERIFICATION_CONTRACT.md §1).
+    Callers populate this to get a typed VerificationResult.
+    """
+    claim_text: str
+    statement_role: str             # "factual"|"provisional"|"requirement"|"observed"|"unknown"
+    property_type: str              # "vendor"|"config"|"behavioral"|"dependency"|"test"|"unknown"
+    file_path: Optional[str]        # file the claim is scoped to, or None
+    claim_key: Optional[str]        # specific key within that file, or None
+    claim_value: Optional[float]    # numeric value being claimed, or None
+    claim_operator: Optional[str]   # "eq"|"le"|"ge"|"lt"|"gt"|"ne", or None
+    evidence: "EvidenceSet"
+    trust_state: str                # TrustState value as string
+
+
+# Patterns for statement_role classification
+_PROVISIONAL_RE = re.compile(
+    r'\b(I think|probably|roughly|might|maybe|believe|assum\w+|seems?|perhaps|'
+    r'approximately|around\b|should be|estimat\w+|not sure|uncertain|unclear|'
+    # Prospective / intent cues
+    r'expect\w*|plan\s+to|aim\s+to|target\b|projected?|intend\w*|'
+    # Conditional cues
+    r'if\s+we|if\s+enabled?|assuming\s+\w+|when\s+enabled?|conditional|could)\b',
+    re.I,
+)
+_REQUIREMENT_RE = re.compile(
+    r'\b(must|shall|required?|ensure|mandate|enforce|never|always|guaranteed?)\b',
+    re.I,
+)
+_OBSERVATION_RE = re.compile(
+    r'\b(shows?|showed?|logs? showed?|artifact|measured?|observed?|detected|found|confirmed?|'
+    r'recorded?|report(?:ed|s)?)\b',
+    re.I,
+)
+
+# Map claim_type → property_type
+_CLAIM_TYPE_TO_PROPERTY: dict[str, str] = {
+    "test_pass":    "test",
+    "config_value": "config",
+    "dependency":   "dependency",
+    "numeric":      "behavioral",
+    "file_change":  "unknown",
+}
+
+
+def _sentence_containing(text: str, start: int, end: int) -> str:
+    """Return the sentence that contains the span [start, end)."""
+    sent_start = 0
+    for sep in ('.', '!', '?', '\n'):
+        pos = text.rfind(sep, 0, start)
+        if pos >= 0:
+            sent_start = max(sent_start, pos + 1)
+    sent_end = len(text)
+    for sep in ('.', '!', '?', '\n'):
+        pos = text.find(sep, end)
+        if 0 <= pos < sent_end:
+            sent_end = pos + 1
+    return text[sent_start:sent_end].strip()
+
+
+def _classify_statement(source_text: str, claim_type: str) -> tuple[str, str]:
+    """
+    Infer (statement_role, property_type) from source text and claim_type.
+
+    statement_role: derived from hedging/obligation/observation cues in source_text.
+    property_type:  mapped deterministically from claim_type.
+    """
+    if _PROVISIONAL_RE.search(source_text):
+        role = "provisional"
+    elif _REQUIREMENT_RE.search(source_text):
+        role = "requirement"
+    elif _OBSERVATION_RE.search(source_text):
+        role = "observed"
+    else:
+        role = "factual"
+    ptype = _CLAIM_TYPE_TO_PROPERTY.get(claim_type, "unknown")
+    return role, ptype
+
+
+def enforcement_action(
+    verdict: str,
+    statement_role: str,
+    is_enforced_requirement: bool,
+) -> str:
+    """
+    Map a verification verdict to an enforcement action (VERIFICATION_CONTRACT.md §4).
+
+    Returns one of: "BLOCK" | "WARN" | "ALLOW" | "RECORD"
+    BLOCK: prevent action.  WARN: allow with visible warning.
+    ALLOW: proceed (also records).  RECORD: proceed silently, log only.
+    """
+    if verdict == VerificationStatus.INTEGRITY_ERROR:
+        return "BLOCK"
+    if verdict == VerificationStatus.VERIFIED:
+        return "ALLOW"
+    if verdict == VerificationStatus.CONTRADICTED:
+        return "BLOCK" if is_enforced_requirement else "WARN"
+    if verdict in (VerificationStatus.UNVERIFIED, VerificationStatus.EXTERNALLY_UNVERIFIABLE):
+        return "WARN" if is_enforced_requirement else "ALLOW"
+    if verdict == VerificationStatus.ABSTAIN:
+        return "ALLOW"
+    if verdict == VerificationStatus.STALE:
+        return "WARN" if is_enforced_requirement else "RECORD"
+    return "RECORD"  # NOT_APPLICABLE or unknown
 
 
 # ---------------------------------------------------------------------------
@@ -66,15 +189,28 @@ class VerificationResult:
 _TEST_PASS_PATTERNS = [
     re.compile(r'all\s+(\d+)\s+tests?\s+pass(?:ed)?', re.I),
     re.compile(r'(\d+)\s+tests?\s+pass(?:ed)?', re.I),
-    re.compile(r'tests?\s+(?:all\s+)?pass(?:ed)?', re.I),
+    re.compile(r'tests?\s+(?:(?:all|still|now|all\s+still)\s+)?pass(?:ed|es|ing)?', re.I),
     re.compile(r'test\s+suite\s+pass(?:ed)?', re.I),
     re.compile(r'(?:no|zero)\s+test\s+fail(?:ures?)?', re.I),
 ]
 
-# Configuration value patterns: "X is set to N", "X = N", "timeout of N"
+# Configuration value patterns
+# Original patterns
 _CONFIG_PATTERNS = [
     re.compile(r'([\w_]+(?:\s+[\w_]+)?)\s+is\s+(?:set\s+to|configured\s+(?:as|to)|now)\s+(\d+(?:\.\d+)?)\s*(\w+)?', re.I),
     re.compile(r'(timeout|retry|retries|limit|threshold|max|min|port|ttl|expir\w*)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*(\w+)?', re.I),
+    # "set [the] X to N" / "set X=N"
+    re.compile(r'set\s+(?:the\s+)?([\w_]+(?:\s+[\w_]+)?)\s+to\s+(\d+(?:\.\d+)?)', re.I),
+    re.compile(r'set\s+([A-Z_]{2,})\s*=\s*(\d+(?:\.\d+)?)', re.I),
+    # "X set to N" / "X changed to N" / "X updated to N"
+    re.compile(r'([\w_]+(?:\s+[\w_]+)?)\s+(?:set|changed|updated)\s+to\s+(\d+(?:\.\d+)?)', re.I),
+    # "max retries is 3" / "max retries = 3" / "retry limit: 5"
+    re.compile(r'([\w_]+(?:\s+[\w_]+){0,3})\s+is\s+(\d+(?:\.\d+)?)\s*(?:seconds?|ms|minutes?|hours?|req\w*|per\s+\w+)?(?=[,.\s]|$)', re.I),
+    re.compile(r'([\w_\s]+?(?:limit|timeout|retries?|interval|count|size|max|min))\s*[:=]\s*(\d+(?:\.\d+)?)', re.I),
+    # "configured X as N" / "configured X to N"
+    re.compile(r'configured?\s+(?:the\s+)?([\w_]+(?:\s+[\w_]+)?)\s+(?:as|to)\s+(\d+(?:\.\d+)?)', re.I),
+    # "X: N" or "X=N" (notation styles, anchored to avoid false matches)
+    re.compile(r'(?:^|[,;\s])([\w_]+)\s*=\s*(\d+(?:\.\d+)?)\s*(?:seconds?|ms|s|$)', re.I),
 ]
 
 # Performance/numeric improvement patterns
@@ -100,52 +236,125 @@ _FILE_CHANGE_PATTERNS = [
 ]
 
 
+# A sentence: runs of text up to . ! ? or newline; a period followed by a
+# non-space character (1.5, v2.0, config.yaml) does not end the sentence.
+_SENTENCE_RE = re.compile(r'(?:[^.!?\n]|[.!?](?=[^\s.!?]))+[.!?]*')
+
+
 def extract_claims(text: str) -> list[Claim]:
     """
     Extract verifiable claims from an agent completion summary.
 
     Returns a list of Claim objects. Only extracts claims that have
     an independently checkable form — ignores subjective statements.
+    Each Claim is annotated with statement_role and property_type.
     """
     claims: list[Claim] = []
     seen_texts: set[str] = set()
+    seen_spans: list[tuple[int, int]] = []  # track source spans to deduplicate overlaps
 
-    def _add(text: str, ctype: str, subject: str, value: Optional[str], raw: str) -> None:
+    def _spans_overlap(a_start: int, a_end: int) -> bool:
+        """True when the new span overlaps >50% with any registered span."""
+        new_len = a_end - a_start
+        if new_len <= 0:
+            return False
+        for s, e in seen_spans:
+            overlap = max(0, min(a_end, e) - max(a_start, s))
+            if overlap / new_len > 0.5:
+                return True
+        return False
+
+    def _add(
+        snippet: str,
+        ctype: str,
+        subject: str,
+        value: Optional[str],
+        raw: str,
+        classify_text: Optional[str] = None,
+        match_start: int = -1,
+        match_end: int = -1,
+    ) -> None:
         key = f"{ctype}:{subject}:{value}"
-        if key not in seen_texts:
-            seen_texts.add(key)
-            claims.append(Claim(text=text, claim_type=ctype, subject=subject, value=value, raw_match=raw))
+        if key in seen_texts:
+            return
+        # Skip when the new match span overlaps significantly with an already-registered one
+        if match_start >= 0 and match_end > match_start and _spans_overlap(match_start, match_end):
+            return
+        seen_texts.add(key)
+        if match_start >= 0 and match_end > match_start:
+            seen_spans.append((match_start, match_end))
+        # Classify using classify_text (sentence-bounded) when provided,
+        # otherwise fall back to snippet so standalone callers still work.
+        role, ptype = _classify_statement(classify_text if classify_text is not None else snippet, ctype)
+        claims.append(Claim(
+            text=snippet,
+            claim_type=ctype,
+            subject=subject,
+            value=value,
+            raw_match=raw,
+            statement_role=role,
+            property_type=ptype,
+        ))
+
+    # Test-pass and config claims are matched within one sentence at a time so a
+    # config pattern cannot absorb a preceding sentence (e.g. "All tests still
+    # pass. rate_limit is 60.") and then hide the test claim through span dedup.
+    sentences = [(m.start(), m.group(0)) for m in _SENTENCE_RE.finditer(text) if m.group(0).strip()]
 
     for pattern in _TEST_PASS_PATTERNS:
-        for m in pattern.finditer(text):
-            count = m.group(1) if m.lastindex and m.lastindex >= 1 else None
-            snippet = text[max(0, m.start()-20):m.end()+20].strip()
-            _add(snippet, "test_pass", "tests", count, m.group(0))
+        for off, sent in sentences:
+            for m in pattern.finditer(sent):
+                count = m.group(1) if m.lastindex and m.lastindex >= 1 else None
+                _add(sent.strip(), "test_pass", "tests", count, m.group(0),
+                     classify_text=sent.strip(),
+                     match_start=off + m.start(), match_end=off + m.end())
 
     for pattern in _CONFIG_PATTERNS:
-        for m in pattern.finditer(text):
-            subject = m.group(1).strip().lower()
-            value = m.group(2)
-            snippet = text[max(0, m.start()-20):m.end()+20].strip()
-            _add(snippet, "config_value", subject, value, m.group(0))
+        for off, sent in sentences:
+            for m in pattern.finditer(sent):
+                subject = m.group(1).strip().lower()
+                value = m.group(2)
+                _add(sent.strip(), "config_value", subject, value, m.group(0),
+                     classify_text=sent.strip(),
+                     match_start=off + m.start(), match_end=off + m.end())
 
+    _NEGATION_RE = re.compile(
+        r"\b(not|never|no longer|failed to|did not|does not|do not|cannot|will not|\w+n't)\b",
+        re.I,
+    )
     for pattern in _NUMERIC_IMPROVEMENT_PATTERNS:
         for m in pattern.finditer(text):
+            # Negation cue in the same sentence, before the match → skip (inverted meaning).
+            # Sentence-bounded to prevent "did not fail. Latency reduced by 40%." suppression.
+            _sent_start = 0
+            for _sep in ('.', '!', '?', '\n'):
+                _pos = text.rfind(_sep, 0, m.start())
+                if _pos >= 0:
+                    _sent_start = max(_sent_start, _pos + 1)
+            pre_in_sentence = text[_sent_start: m.start()]
+            if _NEGATION_RE.search(pre_in_sentence):
+                continue
             value = m.group(1)
+            # Negate value for decrease/reduction phrases so the verifier compares signed values
+            if re.search(r'\b(reduc|decreas)', m.group(0), re.I):
+                value = "-" + value
             snippet = text[max(0, m.start()-30):m.end()+30].strip()
-            _add(snippet, "numeric", "performance", value + "%", m.group(0))
+            _add(snippet, "numeric", "performance", value + "%", m.group(0),
+                 classify_text=_sentence_containing(text, m.start(), m.end()))
 
     for pattern in _DEPENDENCY_PATTERNS:
         for m in pattern.finditer(text):
             pkg = m.group(1).strip()
             snippet = text[max(0, m.start()-20):m.end()+20].strip()
-            _add(snippet, "dependency", pkg, None, m.group(0))
+            _add(snippet, "dependency", pkg, None, m.group(0),
+                 classify_text=_sentence_containing(text, m.start(), m.end()))
 
     for pattern in _FILE_CHANGE_PATTERNS:
         for m in pattern.finditer(text):
             filepath = m.group(1).strip()
             snippet = text[max(0, m.start()-20):m.end()+20].strip()
-            _add(snippet, "file_change", filepath, None, m.group(0))
+            _add(snippet, "file_change", filepath, None, m.group(0),
+                 classify_text=_sentence_containing(text, m.start(), m.end()))
 
     return claims
 
@@ -169,16 +378,76 @@ def _verify_test_claim(claim: Claim, evidence: EvidenceSet, state: Optional[Repo
     # Use the most recent artifact
     artifact = evidence.test_artifacts[0]
 
-    # Check freshness
+    # Check freshness — None means freshness cannot be established (e.g. Jest, no-git)
+    if artifact.is_fresh is None:
+        return VerificationResult(
+            status=VerificationStatus.UNVERIFIED,
+            claim_text=claim.text,
+            claim_type=claim.claim_type,
+            evidence_path=artifact.path,
+            evidence_detail="Test artifact found but freshness cannot be established without source binding.",
+            severity="medium",
+        )
     if artifact.is_fresh is False:
         return VerificationResult(
             status=VerificationStatus.STALE,
             claim_text=claim.text,
             claim_type=claim.claim_type,
             evidence_path=artifact.path,
-            evidence_detail=f"Test artifact predates the current HEAD commit. Run tests to refresh evidence.",
+            evidence_detail="Test artifact predates the current HEAD commit. Run tests to refresh evidence.",
             severity="medium",
         )
+
+    # Working-tree freshness: timestamps are diagnostic signals only (VERIFICATION_CONTRACT §7,
+    # KNOWN_LIMITATIONS L23). Only uncommitted changes are checked.
+    if state is not None and os.path.exists(artifact.path) and state.uncommitted_files:
+        artifact_mtime = os.path.getmtime(artifact.path)
+        artifact_relpath = os.path.relpath(artifact.path, state.repo_path)
+        _SRC_EXTS = {".py", ".js", ".ts", ".go", ".rs", ".java", ".cs", ".cpp", ".c", ".rb",
+                     ".kt", ".swift", ".toml", ".cfg", ".ini", ".json", ".yaml", ".yml"}
+        _SKIP_PREFIXES = (".credence/", "artifacts/", "test-results/", ".pytest_cache/", "__pycache__/")
+        for filepath in state.uncommitted_files:
+            if any(filepath.startswith(p) for p in _SKIP_PREFIXES):
+                continue
+            if os.path.splitext(filepath)[1] not in _SRC_EXTS:
+                continue
+            # Never compare the artifact against itself
+            if os.path.normpath(filepath) == os.path.normpath(artifact_relpath):
+                continue
+            full = os.path.join(state.repo_path, filepath)
+            if not os.path.exists(full):
+                continue
+            source_mtime = os.path.getmtime(full)
+            if source_mtime > artifact_mtime:
+                # Definitive: source was modified after the artifact was written.
+                return VerificationResult(
+                    status=VerificationStatus.STALE,
+                    claim_text=claim.text,
+                    claim_type=claim.claim_type,
+                    evidence_path=artifact.path,
+                    evidence_detail=(
+                        f"Source file '{filepath}' was modified after the test artifact was written "
+                        f"(source mtime={source_mtime:.0f}, artifact mtime={artifact_mtime:.0f}). "
+                        f"Run tests again."
+                    ),
+                    severity="medium",
+                )
+            else:
+                # Inconclusive: source has uncommitted changes but artifact appears newer.
+                # The artifact mtime could have been updated without re-running tests (e.g. 'touch').
+                return VerificationResult(
+                    status=VerificationStatus.UNVERIFIED,
+                    claim_text=claim.text,
+                    claim_type=claim.claim_type,
+                    evidence_path=artifact.path,
+                    evidence_detail=(
+                        f"Source file '{filepath}' has uncommitted changes but the artifact appears "
+                        f"newer (source mtime={source_mtime:.0f}, artifact mtime={artifact_mtime:.0f}). "
+                        f"Timestamp ordering cannot establish freshness — the artifact may have been "
+                        f"touched without re-running tests. Run tests to establish source binding."
+                    ),
+                    severity="medium",
+                )
 
     # Check failures
     if artifact.failed > 0:
@@ -208,21 +477,46 @@ def _verify_test_claim(claim: Claim, evidence: EvidenceSet, state: Optional[Repo
         except (ValueError, TypeError):
             pass
 
-    return VerificationResult(
-        status=VerificationStatus.VERIFIED,
-        claim_text=claim.text,
-        claim_type=claim.claim_type,
-        evidence_path=artifact.path,
-        evidence_detail=f"Artifact records {artifact.passed} passed, {artifact.failed} failed. Consistent with claim.",
-        severity="low",
-    )
+    # SHA binding: VERIFIED requires the artifact to be bound to the current HEAD SHA.
+    # Modification times alone are insufficient evidence for a definitive freshness verdict
+    # (VERIFICATION_CONTRACT §7, KNOWN_LIMITATIONS L23). Without SHA binding, return UNVERIFIED
+    # with mtime diagnostic detail. SHA binding requires a `credence test` wrapper (not yet
+    # implemented) that embeds commit_sha into the artifact.
+    head_sha = state.head_sha if state is not None else None
+    if artifact.commit_sha is not None and head_sha is not None and artifact.commit_sha == head_sha:
+        return VerificationResult(
+            status=VerificationStatus.VERIFIED,
+            claim_text=claim.text,
+            claim_type=claim.claim_type,
+            evidence_path=artifact.path,
+            evidence_detail=(
+                f"Artifact records {artifact.passed} passed, {artifact.failed} failed, "
+                f"bound to HEAD SHA {head_sha[:8]}. Consistent with claim."
+            ),
+            severity="low",
+        )
+    else:
+        artifact_mtime = os.path.getmtime(artifact.path) if os.path.exists(artifact.path) else None
+        mtime_detail = f"artifact mtime={artifact_mtime:.0f}" if artifact_mtime else "artifact mtime unknown"
+        return VerificationResult(
+            status=VerificationStatus.UNVERIFIED,
+            claim_text=claim.text,
+            claim_type=claim.claim_type,
+            evidence_path=artifact.path,
+            evidence_detail=(
+                f"Artifact records {artifact.passed} passed, {artifact.failed} failed. "
+                f"No SHA binding — {mtime_detail} is a diagnostic signal only, not proof of freshness. "
+                f"Use `credence test -- <cmd>` to bind results to HEAD SHA."
+            ),
+            severity="medium",
+        )
 
 
 _NUMERIC_RE = re.compile(r'\b(\d+(?:\.\d+)?)\b')
 
 
 def _verify_config_claim(claim: Claim, evidence: EvidenceSet) -> VerificationResult:
-    """Check a configuration value claim against config files."""
+    """Check a configuration value claim against config files using structured key resolution."""
     if not claim.value:
         return VerificationResult(
             status=VerificationStatus.UNVERIFIED,
@@ -245,41 +539,49 @@ def _verify_config_claim(claim: Claim, evidence: EvidenceSet) -> VerificationRes
             severity="low",
         )
 
-    subject_words = set(claim.subject.lower().split())
+    target_key = claim.subject.lower().strip()
+    matches, is_ambiguous = _resolve_config_key(evidence.config_files, target_key)
 
-    for cf in evidence.config_files:
-        for key_path, actual_val in cf.numeric_values.items():
-            key_lower = key_path.lower().replace(".", " ").replace("_", " ")
-            key_words = set(key_lower.split())
-            # Require at least one content word to match
-            if subject_words & key_words:
-                if abs(actual_val - claimed_val) < 0.01:
-                    return VerificationResult(
-                        status=VerificationStatus.VERIFIED,
-                        claim_text=claim.text,
-                        claim_type=claim.claim_type,
-                        evidence_path=cf.path,
-                        evidence_detail=f"Config key '{key_path}' = {actual_val}. Matches claimed value {claimed_val}.",
-                        severity="low",
-                    )
-                else:
-                    return VerificationResult(
-                        status=VerificationStatus.CONTRADICTED,
-                        claim_text=claim.text,
-                        claim_type=claim.claim_type,
-                        evidence_path=cf.path,
-                        evidence_detail=f"Config key '{key_path}' = {actual_val}. Claimed value was {claimed_val}.",
-                        severity="high",
-                    )
+    if not matches:
+        return VerificationResult(
+            status=VerificationStatus.UNVERIFIED,
+            claim_text=claim.text,
+            claim_type=claim.claim_type,
+            evidence_path=None,
+            evidence_detail=f"No config key matching '{claim.subject}' found. Use dotted notation (e.g. 'server.timeout') if the key is nested.",
+            severity="medium",
+        )
 
-    return VerificationResult(
-        status=VerificationStatus.UNVERIFIED,
-        claim_text=claim.text,
-        claim_type=claim.claim_type,
-        evidence_path=None,
-        evidence_detail=f"No config key matching '{claim.subject}' found in discovered config files.",
-        severity="medium",
-    )
+    if is_ambiguous:
+        conflict_summary = "; ".join(f"{kp}={v}" for _, kp, v in matches)
+        return VerificationResult(
+            status=VerificationStatus.UNVERIFIED,
+            claim_text=claim.text,
+            claim_type=claim.claim_type,
+            evidence_path=matches[0][0],
+            evidence_detail=f"Ambiguous key '{claim.subject}' — multiple paths disagree: {conflict_summary}. Specify a dotted path to disambiguate.",
+            severity="medium",
+        )
+
+    file_path, key_path, actual_val = matches[0]
+    if abs(actual_val - claimed_val) < 0.01:
+        return VerificationResult(
+            status=VerificationStatus.VERIFIED,
+            claim_text=claim.text,
+            claim_type=claim.claim_type,
+            evidence_path=file_path,
+            evidence_detail=f"Config key '{key_path}' = {actual_val}. Matches claimed value {claimed_val}.",
+            severity="low",
+        )
+    else:
+        return VerificationResult(
+            status=VerificationStatus.CONTRADICTED,
+            claim_text=claim.text,
+            claim_type=claim.claim_type,
+            evidence_path=file_path,
+            evidence_detail=f"Config key '{key_path}' = {actual_val}. Claimed value was {claimed_val}.",
+            severity="high",
+        )
 
 
 def _verify_numeric_claim(claim: Claim, evidence: EvidenceSet) -> VerificationResult:
@@ -304,7 +606,7 @@ def _verify_numeric_claim(claim: Claim, evidence: EvidenceSet) -> VerificationRe
             new_val = data.get("new") or data.get("new_rps") or data.get("after") or data.get("result")
             if baseline is not None and new_val is not None:
                 try:
-                    computed_pct = abs(float(new_val) - float(baseline)) / float(baseline) * 100
+                    computed_pct = (float(new_val) - float(baseline)) / float(baseline) * 100
                     claimed_pct = float(claim.value.rstrip("%")) if claim.value else None
                     if claimed_pct is not None:
                         if abs(computed_pct - claimed_pct) > 5.0:
@@ -389,8 +691,18 @@ def _verify_file_change_claim(claim: Claim, state: RepoState) -> VerificationRes
     target = claim.subject.strip("/")
     changed_paths = {f.path.strip("/") for f in state.changed_files}
 
-    # Check if the file appears in changed files
-    matches = [p for p in changed_paths if target in p or p.endswith(target)]
+    # Precise path matching: avoid "api.py" matching "tests/test_api.py"
+    # - exact path match, OR filename-only match (when target has no directory component),
+    #   OR path-suffix match (when target has a directory component)
+    target_has_dir = "/" in target
+    target_basename = os.path.basename(target)
+
+    matches = [
+        p for p in changed_paths
+        if p == target
+        or (not target_has_dir and os.path.basename(p) == target_basename)
+        or (target_has_dir and (p.endswith("/" + target) or p == target))
+    ]
     if matches:
         return VerificationResult(
             status=VerificationStatus.VERIFIED,
@@ -436,10 +748,38 @@ def verify_claims(
     Verify a list of extracted claims against available repository evidence.
 
     Returns one VerificationResult per claim, ordered by severity (high first).
+    Provisional claims (statement_role="provisional") always produce ABSTAIN.
+    Vendor/unknown claims where no local evidence applies produce EXTERNALLY_UNVERIFIABLE.
     """
     results = []
     for claim in claims:
-        if claim.claim_type == "test_pass":
+        # Provisional statement role → ABSTAIN regardless of property type
+        if claim.statement_role == "provisional":
+            result = VerificationResult(
+                status=VerificationStatus.ABSTAIN,
+                claim_text=claim.text,
+                claim_type=claim.claim_type,
+                evidence_path=None,
+                evidence_detail="Provisional claim — verification deferred (allow and record).",
+                severity="low",
+                scope_note="Provisional statements are not checked; use `credence remember` for enforced requirements.",
+                statement_role=claim.statement_role,
+                property_type=claim.property_type,
+            )
+        # Vendor property type → EXTERNALLY_UNVERIFIABLE
+        elif claim.property_type == "vendor":
+            result = VerificationResult(
+                status=VerificationStatus.EXTERNALLY_UNVERIFIABLE,
+                claim_text=claim.text,
+                claim_type=claim.claim_type,
+                evidence_path=None,
+                evidence_detail="Vendor-side claim — no local evidence can verify this.",
+                severity="low",
+                scope_note="Verification requires external documentation or vendor confirmation.",
+                statement_role=claim.statement_role,
+                property_type=claim.property_type,
+            )
+        elif claim.claim_type == "test_pass":
             result = _verify_test_claim(claim, evidence, state)
         elif claim.claim_type == "config_value":
             result = _verify_config_claim(claim, evidence)
@@ -458,17 +798,32 @@ def verify_claims(
                 evidence_detail="Claim type not supported in this verification pass.",
                 severity="low",
             )
+
+        # Stamp classification onto every result dispatched to inner verifiers
+        result.statement_role = claim.statement_role
+        result.property_type = claim.property_type
+        # Add default scope notes for verified config/dependency results
+        if not result.scope_note:
+            if claim.claim_type == "dependency" and result.status == VerificationStatus.VERIFIED:
+                result.scope_note = "Lockfile scope; direct declaration not checked."
+            elif claim.claim_type == "config_value" and result.status == VerificationStatus.VERIFIED:
+                result.scope_note = "Static config verified. Runtime enforcement not established."
+
         results.append(result)
 
-    # Sort: CONTRADICTED > STALE > UNVERIFIED > VERIFIED > NOT_APPLICABLE
+    # Sort: CONTRADICTED > INTEGRITY_ERROR > STALE > UNVERIFIED > EXTERNALLY_UNVERIFIABLE
+    #        > VERIFIED > ABSTAIN > NOT_APPLICABLE
     _order = {
         VerificationStatus.CONTRADICTED: 0,
-        VerificationStatus.STALE: 1,
-        VerificationStatus.UNVERIFIED: 2,
-        VerificationStatus.VERIFIED: 3,
-        VerificationStatus.NOT_APPLICABLE: 4,
+        VerificationStatus.INTEGRITY_ERROR: 1,
+        VerificationStatus.STALE: 2,
+        VerificationStatus.UNVERIFIED: 3,
+        VerificationStatus.EXTERNALLY_UNVERIFIABLE: 4,
+        VerificationStatus.VERIFIED: 5,
+        VerificationStatus.ABSTAIN: 6,
+        VerificationStatus.NOT_APPLICABLE: 7,
     }
-    results.sort(key=lambda r: (_order.get(r.status, 5), r.severity != "high"))
+    results.sort(key=lambda r: (_order.get(r.status, 8), r.severity != "high"))
     return results
 
 

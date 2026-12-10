@@ -107,6 +107,11 @@ _DOMAIN_KW_RE = re.compile(
     r'quota|max[\s_-]?retries|timeout|concurrency|tokens?)\b',
     re.IGNORECASE,
 )
+_VENDOR_RE = re.compile(
+    r"\b(vendor|provider|docs?|documentation|support|they|the api)\s+"
+    r"(says?|said|claims?|claimed|states?|stated|told us|allows?|permits?|promises?)\b",
+    re.IGNORECASE,
+)
 # No trailing \b — allows matching numbers glued to units: 30s, 5MB, 256KB, 50ms
 _NUMERIC_RE   = re.compile(r'\b\d+(?:\.\d+)?')
 _URL_CTX_RE   = re.compile(r'(?:://|[?=&/]v?)\d')
@@ -125,7 +130,16 @@ def _classify(text: str) -> tuple[bool, str]:
     if _WEAK_RE.search(lower) and _NUMERIC_RE.search(text):
         return True, "user_estimate"
 
-    # Ghost heuristic: numeric + domain keyword + not a URL value
+    # Vendor attribution with a number: "the vendor says ... 100 requests per minute"
+    if _VENDOR_RE.search(text) and _NUMERIC_RE.search(text) and not _URL_CTX_RE.search(text):
+        return True, "vendor_claim"
+
+    # Ghost heuristic: numeric + domain keyword + not a URL value. A request or
+    # question ("Please change rate_limit to 100", "Is the timeout 30?") is an
+    # instruction to the agent, not a statement of fact, so it is not registered.
+    from credence.attest import _REQUEST_RE
+    if "?" in text or _REQUEST_RE.search(text):
+        return False, ""
     if (_NUMERIC_RE.search(text)
             and _DOMAIN_KW_RE.search(text)
             and not _URL_CTX_RE.search(text)):
@@ -141,7 +155,7 @@ def _derive_session_id() -> str:
     return derive_session_id()
 
 
-def observe(text: str, session_id: str, db_path: str) -> bool:
+def observe(text: str, session_id: str, db_path: str, scope_id: str | None = None) -> bool:
     """
     Inspect a text fragment and register it if uncertain.
     Returns True if a registration was made.
@@ -169,6 +183,7 @@ def observe(text: str, session_id: str, db_path: str) -> bool:
                 zone="LOW",
                 source=src if ok else source_type,
                 constraint_type="observation",
+                scope_id=scope_id,
             )
             registered += 1
         return registered > 0
@@ -232,14 +247,49 @@ def main() -> int:
     if not text:
         return 0
 
-    from credence._resolve import resolve_db_path, resolve_session_id
+    from credence._resolve import resolve_db_path, resolve_session_id, resolve_scope_id
     db_path    = resolve_db_path(payload)
     session_id = resolve_session_id(payload)
 
     if not os.path.exists(db_path):
         return 0
 
-    observe(text, session_id, db_path)
+    cwd = payload.get("cwd")
+    cwd = cwd if isinstance(cwd, str) and cwd else None
+    scope_id = resolve_scope_id(cwd)
+    status, detail = "ok", ""
+    try:
+        from credence.registry import CredenceRegistry
+        from credence.attest import apply_confirmations
+        reg = CredenceRegistry(db_path)
+        # This text is what the user typed: record its hash so a later relayed
+        # confirmation can be checked, and apply any confirmation it contains.
+        reg.record_user_prompt(text, scope_id)
+        confirmed, _ = apply_confirmations(reg, text, session_id, scope_id, attested=True)
+    except Exception as exc:
+        status, detail = "inactive", f"{type(exc).__name__}: {exc}"
+        confirmed = []
+    # A confirmation that resolved an existing claim is not a new uncertain claim,
+    # but the rest of the message may carry new ones: observe it without the
+    # confirming sentences (previously the whole message was skipped).
+    if confirmed:
+        try:
+            from credence.attest import confirmation_sentences
+            rest = text
+            for sent in confirmation_sentences(text):
+                rest = rest.replace(sent, " ")
+            rest = rest.strip()
+        except Exception:
+            rest = ""
+        if rest:
+            observe(rest, session_id, db_path, scope_id=scope_id)
+    else:
+        observe(text, session_id, db_path, scope_id=scope_id)
+    try:
+        from credence import heartbeat
+        heartbeat.record("observer", cwd, status=status, detail=detail)
+    except Exception:
+        pass
     return 0  # observer never blocks
 
 

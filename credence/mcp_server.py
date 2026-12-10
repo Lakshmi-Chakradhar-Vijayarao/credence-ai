@@ -57,7 +57,6 @@ from .context_manager import (
     _GTS_NUM_PATTERN,
     _GTS_CODE_BLOCK,
     _GTS_SKIP_PREFIXES,
-    _GTS_SENTENCE_SPLIT,
 )
 from .registry import CredenceRegistry
 from .temporal_patterns import scan_temporal, scan_domain_assignments, TEMPORAL_J_SCORES
@@ -92,18 +91,20 @@ _registry: Optional[CredenceRegistry] = None
 _registry_lock = threading.Lock()
 
 
+def _scope_id() -> str:
+    from ._resolve import resolve_scope_id
+    return resolve_scope_id(os.getcwd())
+
+
 def _get_registry() -> CredenceRegistry:
     global _registry
     if _registry is None:
         with _registry_lock:
             if _registry is None:  # double-checked locking
-                db_path = (
-                    os.environ.get("CREDENCE_DB_PATH")
-                    or os.environ.get("CREDENCE_DB")           # alias used by hooks.py / observer.py
-                    or os.environ.get("CREDENCE_REGISTRY_PATH")
-                    or "epistemic_registry.db"
-                )
-                _registry = CredenceRegistry(db_path=db_path)
+                # Same resolution as the hooks (credence._resolve): env override,
+                # else epistemic_registry.db resolved against the working directory.
+                from ._resolve import resolve_db_path
+                _registry = CredenceRegistry(db_path=resolve_db_path())
     return _registry
 
 
@@ -126,7 +127,7 @@ def _expand_tokens(tokens: set) -> set:
 
 def _scan_output(output_text: str, registry: CredenceRegistry, session_id: str, turn: int = 0) -> tuple[str, list]:
     """Scan output for unverified numeric literals. Returns (annotated_text, hits)."""
-    constraints = registry.list_uncertain(session_id)
+    constraints = registry.list_open(session_id, _scope_id())
     if not constraints:
         return output_text, []
 
@@ -154,7 +155,7 @@ def _scan_output(output_text: str, registry: CredenceRegistry, session_id: str, 
         else:
             # Everything else: unverified — binary, no confidence tiers
             tier = "⚠ CREDENCE[unverified]"
-        return (f"  # {tier}: {text}" if for_code else f" ⚠ {tier}: {text}")
+        return (f"  # {tier}: {text}" if for_code else f" {tier}: {text}")
 
     hits: list[dict] = []
     result = output_text
@@ -217,35 +218,34 @@ def _scan_output(output_text: str, registry: CredenceRegistry, session_id: str, 
 
         return fence + "\n".join(out) + close
 
-    result = _GTS_CODE_BLOCK.sub(annotate_code_block, result)
-
-    # Pass 2 — prose (non-code segments)
-    segments = _GTS_CODE_BLOCK.split(result)
-    prose_out = []
-    for seg in segments:
-        if seg.startswith("```") or seg.endswith("```"):
-            prose_out.append(seg)
-            continue
-        sentences = _GTS_SENTENCE_SPLIT.split(seg)
-        new_sents = []
-        for sent in sentences:
-            if "CREDENCE:" in sent:
-                new_sents.append(sent)
+    # Pass 2 — prose. Annotate only the text OUTSIDE code blocks, in place, and
+    # keep the original whitespace. (Previously the prose pass ran over the
+    # captured code-block bodies too, so every code line was annotated twice in
+    # `hits`, while the prose annotations were computed and then discarded.)
+    def annotate_prose(seg: str) -> str:
+        parts = re.split(r'((?<=[.!?])[ \t]+|\n+)', seg)
+        for i in range(0, len(parts), 2):          # even indices = sentences
+            sent = parts[i]
+            if not sent.strip() or "CREDENCE" in sent:
                 continue
             for val, c in value_map.items():
                 if re.search(r'\b' + re.escape(val) + r'\b', sent):
-                    sent = sent.rstrip() + _annotation(c, val, for_code=False)
+                    stripped = sent.rstrip()
+                    parts[i] = stripped + _annotation(c, val, for_code=False) + sent[len(stripped):]
                     hits.append({"value": val, "constraint_id": c["constraint_id"],
                                  "constraint_text": c.get("content","")[:80],
-                                 "line": sent.strip(), "eff_conf": c.get("eff_conf",0.5),
+                                 "line": parts[i].strip(), "eff_conf": c.get("eff_conf",0.5),
                                  "source": "prose"})
                     break
-            new_sents.append(sent)
-        prose_out.append(" ".join(new_sents))
+        return "".join(parts)
 
-    # prose_out will have interleaved code+prose; simplest: just return result from code pass
-    # (prose pass on the already-annotated result is correct)
-    return result, hits
+    out_chunks, pos = [], 0
+    for m in _GTS_CODE_BLOCK.finditer(result):
+        out_chunks.append(annotate_prose(result[pos:m.start()]))
+        out_chunks.append(annotate_code_block(m))
+        pos = m.end()
+    out_chunks.append(annotate_prose(result[pos:]))
+    return "".join(out_chunks), hits
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +392,7 @@ if _FASTMCP_AVAILABLE:
             zone            = "LOW",
             constraint_type = registry_type,
             source_url      = source_url or None,
+            scope_id        = _scope_id(),
         )
         hint = _verification_hint(source_type, content, source_url)
         return {
@@ -439,15 +440,62 @@ if _FASTMCP_AVAILABLE:
             Updated constraint dict with verified=True and audit fields.
         """
         registry = _get_registry()
-        result   = registry.verify(constraint_id, verified_value, evidence=evidence, source=source)
+        if registry.get_constraint(constraint_id) is None:
+            return {"error": f"constraint_id '{constraint_id}' not found"}
+        # The agent calls this tool, so `source` and `evidence` are the agent's
+        # statements. They verify only when the confirmation text matches a prompt
+        # the user actually typed (captured by the UserPromptSubmit observer).
+        # The matched text must itself state a confirmation of this claim: a user
+        # request such as "mark it as verified" is not the user confirming the value.
+        # It must also name this claim's subject and carry its value: "Actually it
+        # is 60." names nothing and cannot verify a rate-limit claim at 60.
+        from .attest import confirmation_sentences, classify_confirmation, open_candidates
+        target = registry.get_constraint(constraint_id)
+        # Only prompts the user typed after this claim was registered can attest it.
+        _after = target.get("created_at")
+        units = ((registry.attested_units_after(evidence, _scope_id(), _after) if evidence else []) +
+                 registry.attested_units_after(verified_value, _scope_id(), _after))
+        others = [c for c in open_candidates(registry, session_id, _scope_id())
+                  if c["constraint_id"] != constraint_id]
+        attested, unnamed = [], []
+        for sent in (s for u in units for s in confirmation_sentences(u)):
+            hit, amb = classify_confirmation(sent, [target] + others)
+            if [c["constraint_id"] for c in hit] == [constraint_id]:
+                attested.append(sent)
+            elif any(c["constraint_id"] == constraint_id for c in amb):
+                unnamed.append(sent)
+        if not attested and unnamed:
+            result = registry.propose(constraint_id, verified_value, f"user prompt (claim not named): {unnamed[0][:200]}",
+                                      proposed_by="user", basis="user_unnamed")
+            if "error" in result:
+                return result
+            result["status"]  = "proposed"
+            result["basis"]   = "user_unnamed"
+            result["message"] = (
+                "Not verified: the user's confirmation did not name which claim it refers to "
+                "(it carries the value but not the subject, or matches several claims). The claim is "
+                f"still UNVERIFIED. Ask the user to name it, or to run `credence confirm {constraint_id}`."
+            )
+            return result
+        if attested:
+            result = registry.verify(constraint_id, verified_value,
+                                     evidence=f"user prompt: {attested[0][:200]}",
+                                     source="user", basis="human_attested")
+            result["status"]  = "verified"
+            result["basis"]   = "human_attested"
+            result["message"] = (f"Verified: the confirmation matches what the user typed. "
+                                 f"Confirmed value: '{verified_value}'.")
+            return result
+        result = registry.propose(constraint_id, verified_value, evidence, proposed_by=f"mcp:{source}")
         if "error" in result:
             return result
-        result["status"]   = "verified"
-        result["audit"]    = {"source": source, "evidence": evidence or "(none provided)"}
-        result["message"]  = (
-            f"Verified by '{source}'. Confirmed value: '{verified_value}'. "
-            + (f"Evidence: {evidence}. " if evidence else "Warning: no evidence recorded. ")
-            + "Safe to implement code that depends on this value."
+        result["status"]  = "proposed"
+        result["basis"]   = "agent_proposed"
+        result["message"] = (
+            "Recorded as evidence PROPOSED by the agent. The claim is still UNVERIFIED: "
+            "agent-supplied evidence is not independent verification. Ask the user to confirm "
+            f"the value in chat, or to run `credence confirm {constraint_id}` in their terminal. "
+            "Do not treat this value as established."
         )
         return result
 
@@ -466,89 +514,195 @@ if _FASTMCP_AVAILABLE:
             count, constraints list (id, content, j_score, zone), message.
         """
         registry    = _get_registry()
-        constraints = registry.list_uncertain(session_id)
+        scope       = _scope_id()
+        constraints = registry.list_open(session_id, scope)
         count       = len(constraints)
         message = (
-            "All constraints verified."
+            "No unverified constraints in this session or repository."
             if count == 0
             else f"{count} unverified constraint(s) — confirm before shipping code."
         )
-        return {"count": count, "constraints": constraints, "message": message}
+        # Context is reported so a mismatch between hook and MCP paths is visible.
+        return {"count": count, "constraints": constraints, "message": message,
+                "context": {"session_id": session_id, "scope_id": scope,
+                            "db_path": registry._db_path}}
 
     @mcp.tool()
     def credence_gate(
         tool_name:         str,
         arguments_summary: str,
         session_id:        str,
+        file_path:         str = "",
+        proposed_content:  str = "",
     ) -> dict:
         """
-        Pre-execution epistemic gate (CP4): block irreversible tool calls that
-        embed unverified constraint values.
+        Pre-execution epistemic gate (CP4): check a proposed tool call against
+        trusted requirements and unverified registry constraints.
 
-        Call BEFORE write_file, execute_code, send_request, deploy, or any
-        tool that would embed a user-stated value into code or infrastructure.
-        Uses synonym-expansion to catch paraphrase overlap ("how fast" ↔ "rate limit").
+        Enforcement policy (VERIFICATION_CONTRACT.md §4):
+          BLOCK  — CONTRADICTED against an enforced requirement
+          WARN   — registry word-overlap with unverified constraints (advisory)
+          PROCEED — no overlap and no requirement contradiction
+
+        Call BEFORE Write / Edit / Bash / deploy, or any tool that would
+        embed a user-stated value into code or infrastructure.
 
         Args:
-            tool_name:           Name of the tool about to be called.
-            arguments_summary:   Brief summary of arguments (omit secrets).
-            session_id:          Session identifier.
+            tool_name:          Name of the tool about to be called.
+            arguments_summary:  Brief summary of arguments (omit secrets).
+            session_id:         Session identifier.
+            file_path:          (optional) Absolute path of the file being written.
+                                Required for requirement-based evaluation.
+            proposed_content:   (optional) Full text the file will contain after
+                                the write.  Required for requirement-based evaluation.
+                                For Edit calls: the reconstructed post-edit content.
 
         Returns:
-            proceed: bool, blocked_by: list, recommendation: str.
+            proceed:          bool — False on BLOCK: a contradicted enforced requirement, or a
+                              change to a protected file that could not be evaluated.
+            enforcement:      {state: evaluated | not_evaluated | evaluation_failed, error, detail}
+            blocked_by:       list — requirement receipts that caused a BLOCK.
+            warnings:         list — registry overlap or WARN-level receipts.
+            unverified_count: int
+            recommendation:   str
         """
-        registry  = _get_registry()
-        uncertain = registry.list_uncertain(session_id)
+        # ── Stage 3: requirement-based evaluation ───────────────────────────
+        # Enforcement boundary (evaluator.py): with file_path + proposed_content the
+        # content is evaluated. Without content, a request that names a protected
+        # file is blocked as unevaluable. Evaluator failure in a repository with an
+        # approved enforced requirement blocks; elsewhere it is reported, never hidden.
+        requirement_blocks: list[dict] = []
+        requirement_warns:  list[dict] = []
+        from credence.evaluator import (evaluate_action_safe, evaluate_named_paths, opted_in,
+                                        protected_requirements, _unevaluable, format_receipt)
+        from ._resolve import project_root
+        repo_path = project_root(os.getcwd())
+        receipts, eval_error = [], None
+        if file_path and proposed_content:
+            receipts, eval_error = evaluate_action_safe(
+                "pre-action", "Write",
+                {"tool_input": {"file_path": file_path, "content": proposed_content}},
+                session_id, repo_path)
+            enforcement_state = "evaluated"
+        else:
+            try:
+                receipts = evaluate_named_paths(file_path, f"{arguments_summary} {file_path}", repo_path)
+            except Exception as exc:
+                eval_error = f"{type(exc).__name__}: {exc}"
+                try:
+                    protected = bool(protected_requirements(repo_path))
+                except Exception:
+                    protected = opted_in(repo_path)
+                if protected:
+                    receipts = [_unevaluable(None, file_path or None,
+                                             f"the evaluator failed ({eval_error[:120]})")]
+            enforcement_state = "not_evaluated"
+        if eval_error:
+            enforcement_state = "evaluation_failed"
+        for r in receipts:
+            entry = {
+                "requirement_id":   r.requirement_id,
+                "requirement_text": r.requirement_text,
+                "verdict":          r.verdict,
+                "action":           r.action,
+                "file_path":        r.file_path or "",
+                "found_key":        r.found_key or "",
+                "found_value":      r.found_value,
+                "claimed_value":    r.claimed_value,
+                "scope_note":       r.scope_note,
+                "formatted":        format_receipt(r),
+            }
+            if r.action == "BLOCK":
+                requirement_blocks.append(entry)
+            elif r.action == "WARN":
+                requirement_warns.append(entry)
+        enforcement = {
+            "state": enforcement_state,
+            "error": eval_error,
+            "detail": {
+                "evaluated": "Proposed content was checked against approved requirements.",
+                "not_evaluated": ("No proposed_content supplied: requirement values were not "
+                                  "checked. Pass file_path and proposed_content for Write/Edit."),
+                "evaluation_failed": ("The requirement evaluator failed; this is not a "
+                                      "verification. Protected changes are blocked."),
+            }[enforcement_state],
+        }
 
-        if not uncertain:
+        if requirement_blocks:
+            block_summary = " | ".join(
+                f"{b['requirement_id']}: {b['scope_note'][:80]}" for b in requirement_blocks[:2]
+            )
+            unevaluable = all(b["verdict"] == "UNEVALUABLE" for b in requirement_blocks)
+            what = ("touches a file protected by an enforced requirement and could not be evaluated"
+                    if unevaluable else
+                    f"contradicts {len(requirement_blocks)} enforced requirement(s)")
             return {
-                "proceed":          True,
-                "blocked_by":       [],
+                "proceed":          False,
+                "blocked_by":       requirement_blocks,
+                "warnings":         requirement_warns,
                 "unverified_count": 0,
-                "recommendation":   "PROCEED — no unverified constraints in this session.",
+                "enforcement":      enforcement,
+                "recommendation":   (
+                    f"BLOCK — proposed change {what}. Correct the value(s) or supply "
+                    f"evaluable content before proceeding. "
+                    f"Detail: {block_summary}"
+                ),
             }
 
-        action_text  = f"{tool_name} {arguments_summary}".lower()
-        raw_tokens   = set(re.sub(r"[^\w\s]", " ", action_text).split()) - _CE_STOPWORDS
-        action_tokens = _expand_tokens(raw_tokens)
+        # ── Registry overlap (advisory WARN only) ───────────────────────────
+        registry  = _get_registry()
+        uncertain = registry.list_open(session_id, _scope_id())
 
-        blocking: list[dict] = []
-        for c in uncertain:
-            c_raw    = set(re.sub(r"[^\w\s]", " ", c["content"].lower()).split()) - _CE_STOPWORDS
-            c_tokens = _expand_tokens(c_raw)
-            overlap  = action_tokens & c_tokens
-            if len(overlap) >= 2:
-                c["overlap_terms"] = list(overlap)[:6]
-                c["how_to_verify"] = _verification_hint(
-                    c.get("constraint_type", "observation"),
-                    c["content"],
-                    c.get("source_url") or "",
-                )
-                blocking.append(c)
+        overlap_warns: list[dict] = []
+        if uncertain:
+            action_text   = f"{tool_name} {arguments_summary}".lower()
+            raw_tokens    = set(re.sub(r"[^\w\s]", " ", action_text).split()) - _CE_STOPWORDS
+            action_tokens = _expand_tokens(raw_tokens)
 
-        if blocking:
-            cids = ", ".join(c["constraint_id"] for c in blocking)
-            hints = "; ".join(
-                f"{c['constraint_id']}: {c['how_to_verify']}" for c in blocking
+            for c in uncertain:
+                c_raw    = set(re.sub(r"[^\w\s]", " ", c["content"].lower()).split()) - _CE_STOPWORDS
+                c_tokens = _expand_tokens(c_raw)
+                overlap  = action_tokens & c_tokens
+                if len(overlap) >= 2:
+                    c_copy = dict(c)
+                    c_copy["overlap_terms"] = list(overlap)[:6]
+                    c_copy["how_to_verify"] = _verification_hint(
+                        c.get("constraint_type", "observation"),
+                        c["content"],
+                        c.get("source_url") or "",
+                    )
+                    overlap_warns.append(c_copy)
+
+        all_warns = requirement_warns + overlap_warns
+        if eval_error:
+            all_warns = [{"content": f"Credence requirement evaluation failed: {eval_error[:160]}",
+                          "scope_note": "Requirement evaluation failed — not a verification."}] + all_warns
+        session_type = _detect_session_type(f"{tool_name} {arguments_summary}")
+
+        if all_warns:
+            warn_summary = "; ".join(
+                w.get("scope_note", w.get("content", ""))[:60] for w in all_warns[:2]
             )
             recommendation = (
-                f"BLOCK — {len(blocking)} unverified constraint(s) may affect this action. "
-                f"Verify first (IDs: {cids}). "
-                f"How to verify — {hints}."
+                f"PROCEED WITH CAUTION — {len(all_warns)} advisory warning(s). "
+                f"{warn_summary}. "
+                "Verify before shipping. Use credence_constraints to see all pending."
             )
-        else:
+        elif uncertain:
             recommendation = (
                 f"PROCEED — {len(uncertain)} unverified constraint(s) exist "
                 "but none are topically related to this action."
             )
-
-        session_type = _detect_session_type(f"{tool_name} {arguments_summary}")
+        else:
+            recommendation = "PROCEED — no unverified constraints in this session or repository."
 
         return {
-            "proceed":          len(blocking) == 0,
-            "blocked_by":       blocking,
+            "proceed":          True,
+            "blocked_by":       [],
+            "warnings":         all_warns,
             "unverified_count": len(uncertain),
             "session_type":     session_type,
+            "enforcement":      enforcement,
             "recommendation":   recommendation,
         }
 
@@ -635,6 +789,7 @@ if _FASTMCP_AVAILABLE:
                 zone            = "LOW",
                 source          = "temporal_scan",
                 constraint_type = "vendor_claim",
+                scope_id        = _scope_id(),
             )
             stale_registered.append({
                 "constraint_id": cid,
@@ -658,6 +813,7 @@ if _FASTMCP_AVAILABLE:
                 zone            = "LOW",
                 source          = "self_probe",
                 constraint_type = "config",
+                scope_id        = _scope_id(),
             )
             domain_registered.append({
                 "constraint_id": cid,
@@ -746,17 +902,76 @@ if _FASTMCP_AVAILABLE:
             injected_count, system_block (prepend to system prompt), items, message.
         """
         from .memory import CredenceMemory
+        from .knowledge import KnowledgeStore
+        from .integrity import _load_requirements_trusted
+        import os as _os
+
         mem    = CredenceMemory(_get_registry())
         recall = mem.recall_and_inject(
             project        = project_id,
             new_session_id = new_session_id,
             context_hint   = context_hint,
         )
+
+        # Stage 4: augment recall with persistent receipts and approved requirements
+        # Knowledge is keyed by repository (same store the CLI writes test receipts to),
+        # not by the user-chosen project_id name used for memory snapshots.
+        from ._resolve import project_root
+        repo_path = project_root(_os.getcwd())
+        requirements = []
+        violations = []
+        knowledge_error = None
+        try:
+            trusted = _load_requirements_trusted(repo_path)
+            requirements = trusted.requirements
+            if requirements:
+                from .regression import evaluate_requirements, violation_items
+                violations = violation_items(evaluate_requirements(repo_path, requirements), requirements)
+        except Exception as e:  # requirement check failure must be visible, not silent
+            knowledge_error = f"requirement check failed: {type(e).__name__}"
+        try:
+            store = KnowledgeStore.for_repo(repo_path)
+            reg = _get_registry()
+            all_constraints = reg.get_scoped_constraints(_scope_id())
+            knowledge_block = store.recall_summary(
+                registry_constraints=all_constraints,
+                requirements=requirements,
+                max_tokens=1500,
+                legacy_unscoped=reg.count_unscoped(),
+                violations=violations,
+            )
+            stale_evidence_count = (
+                len(store.list_receipts(status="STALE")) +
+                len(store.list_test_receipts(status="STALE"))
+            )
+            current_test_receipts = store.list_test_receipts(status="CURRENT")
+            if knowledge_error:
+                knowledge_block = f"[CREDENCE WARNING] {knowledge_error}\n" + knowledge_block
+        except Exception as e:
+            from .knowledge import KnowledgeUnavailable, knowledge_unavailable_message
+            if isinstance(e, KnowledgeUnavailable):
+                knowledge_error = knowledge_unavailable_message(e).strip()
+            else:
+                knowledge_error = f"project knowledge could not be read: {type(e).__name__}"
+            lines = ["[CREDENCE PROJECT KNOWLEDGE UNAVAILABLE]", knowledge_error,
+                     "Stored test evidence and earlier assumptions are NOT included below; "
+                     "do not treat their absence as meaning there are none."]
+            for v in violations:
+                lines.append(f"ACTIVE CONTRADICTION: {v['text']} — {v['detail']}")
+            knowledge_block = "\n".join(lines)
+            stale_evidence_count = 0
+            current_test_receipts = []
+
+        # Merge knowledge_block into system_block
+        combined_system_block = recall.system_block
+        if knowledge_block:
+            combined_system_block = knowledge_block + "\n\n" + combined_system_block
+
         return {
             "project_id":     recall.project_id,
             "new_session_id": recall.new_session_id,
             "injected_count": recall.injected_count,
-            "system_block":   recall.system_block,
+            "system_block":   combined_system_block,
             "items": [
                 {"constraint_id": i.get("constraint_id"),
                  "content":       i.get("content"),
@@ -764,12 +979,19 @@ if _FASTMCP_AVAILABLE:
                  "j_score":       i.get("j_score")}
                 for i in recall.items
             ],
-            "is_empty": recall.is_empty(),
+            "is_empty": recall.is_empty() and not requirements,
+            "stale_evidence_count": stale_evidence_count,
+            "current_test_receipts": len(current_test_receipts),
+            "approved_requirements": len(requirements),
+            "knowledge_block": knowledge_block,
+            "knowledge_error": knowledge_error,
             "message": (
-                f"Loaded {recall.injected_count} unverified constraint(s) from "
-                f"project '{project_id}' into session '{new_session_id}'."
-                if not recall.is_empty()
-                else f"No unverified constraints found for project '{project_id}'."
+                f"Loaded {recall.injected_count} unverified constraint(s), "
+                f"{len(requirements)} approved requirement(s), "
+                f"{stale_evidence_count} stale evidence receipt(s) "
+                f"from project '{project_id}' into session '{new_session_id}'."
+                if not recall.is_empty() or requirements
+                else f"No unverified constraints or requirements found for project '{project_id}'."
             ),
         }
 
@@ -793,61 +1015,63 @@ if _FASTMCP_AVAILABLE:
         Returns:
             verified_count, verified_ids, candidates_checked, message.
         """
-        _CONFIRM_PHRASES = frozenset({
-            "actually", "confirmed", "i checked", "turns out", "verified",
-            "it is", "it's", "the answer is", "we confirmed", "just checked",
-            "double checked", "double-checked", "in fact", "correction",
-            "to clarify", "clarification", "the actual", "the real",
-            "as per", "according to", "per the docs", "per docs",
-            "i verified", "we verified", "found out", "it turns out",
-        })
-        _AUTOVERIFY_STOPWORDS = frozenset({
-            "the", "a", "an", "is", "it", "its", "this", "that", "for",
-            "and", "or", "to", "of", "in", "on", "at", "by", "be", "are",
-        })
-
-        text_lower = text.lower()
-        has_signal = any(p in text_lower for p in _CONFIRM_PHRASES)
-        if not has_signal:
+        from .attest import confirmation_sentences, apply_confirmations
+        if not confirmation_sentences(text):
             return {
                 "verified_count":    0,
                 "verified_ids":      [],
+                "proposed_ids":      [],
                 "candidates_checked": 0,
                 "message":           "No confirmation signal detected in text.",
             }
 
-        registry  = _get_registry()
-        uncertain = registry.list_uncertain(session_id)
-        if not uncertain:
+        registry = _get_registry()
+        scope = _scope_id()
+        from .attest import open_candidates
+        candidates = open_candidates(registry, session_id, scope)
+        if not candidates:
             return {
                 "verified_count":    0,
                 "verified_ids":      [],
+                "proposed_ids":      [],
                 "candidates_checked": 0,
                 "message":           "Confirmation detected but no unverified constraints in session.",
             }
 
-        text_tokens = set(re.sub(r"[^\w\s]", " ", text_lower).split()) - _AUTOVERIFY_STOPWORDS
+        # Only text the user actually typed (hash-matched against prompts the
+        # observer captured) can verify. Anything else is recorded as proposed.
+        attested_units = registry.attested_units(text, scope)
         verified_ids: list[str] = []
-
-        for c in uncertain:
-            c_tokens = set(
-                re.sub(r"[^\w\s]", " ", c["content"].lower()).split()
-            ) - _AUTOVERIFY_STOPWORDS
-            overlap = text_tokens & c_tokens
-            if len(overlap) >= 2:
-                registry.verify(c["constraint_id"], f"auto-verified from: {text[:80]}")
-                verified_ids.append(c["constraint_id"])
+        proposed_ids: list[str] = []
+        if attested_units:
+            for unit in attested_units:
+                v, amb = apply_confirmations(registry, unit, session_id, scope, attested=True,
+                                             attested_at=registry.prompt_captured_at(unit, scope))
+                verified_ids += [i for i in v if i not in verified_ids]
+                proposed_ids += [i for i in amb if i not in proposed_ids]
+        else:
+            _, proposed_ids = apply_confirmations(registry, text, session_id, scope,
+                                                  attested=False, proposed_by="mcp:autoverify")
 
         n = len(verified_ids)
+        if n:
+            msg = f"Auto-verified {n} constraint(s) from the user's own confirmation."
+        elif proposed_ids and attested_units:
+            msg = (f"The user's confirmation did not name which claim it refers to; {len(proposed_ids)} "
+                   "possible claim(s) stay unverified. Ask the user to name the claim, or to run "
+                   "`credence confirm <id>`.")
+        elif proposed_ids:
+            msg = (f"{len(proposed_ids)} constraint(s) matched, but this text was not found among "
+                   "the user's prompts, so it was recorded as proposed evidence only. The claims stay "
+                   "unverified until the user confirms them.")
+        else:
+            msg = "Confirmation signal present but no constraints matched (< 2 token overlap)."
         return {
             "verified_count":    n,
             "verified_ids":      verified_ids,
-            "candidates_checked": len(uncertain),
-            "message": (
-                f"Auto-verified {n} constraint(s) matching confirmation signal."
-                if n > 0
-                else "Confirmation signal present but no constraints matched (< 2 token overlap)."
-            ),
+            "proposed_ids":      proposed_ids,
+            "candidates_checked": len(candidates),
+            "message": msg,
         }
 
     @mcp.tool()
@@ -924,7 +1148,10 @@ if _FASTMCP_AVAILABLE:
             project_id:  Optional project to associate with the snapshot.
         """
         registry = _get_registry()
+        # Session-scoped by design; the repository-wide count is reported separately
+        # so claims registered under another session id (e.g. by the hooks) are visible.
         uncertain = registry.list_uncertain(session_id)
+        repo_open = registry.list_open(None, _scope_id())
         summaries = [
             {"content": c["content"][:100], "constraint_id": c["constraint_id"],
              "source": c.get("source", ""), "verified": c.get("verified", False)}
@@ -936,6 +1163,7 @@ if _FASTMCP_AVAILABLE:
             "action_required":     len(uncertain) > 0,
             "unverified_count":    len(uncertain),
             "constraint_summaries": summaries,
+            "repository_unverified_count": len(repo_open),
         }
 
     @mcp.tool()
@@ -964,10 +1192,17 @@ if _FASTMCP_AVAILABLE:
         only_a   = nums_a - nums_b
         only_b   = nums_b - nums_a
         contradictions = []
+        unmatched = []
+        # A value present in one text only is a contradiction only when the other
+        # text states a different value; if one side states no number at all there
+        # is nothing to conflict with (reported under "unmatched" instead).
+        one_sided = not (only_a and only_b)
         for n in only_a:
-            contradictions.append({"value_a": n, "value_b": None, "note": f"{n!r} in text_a only"})
+            entry = {"value_a": n, "value_b": None, "note": f"{n!r} in text_a only"}
+            (unmatched if one_sided else contradictions).append(entry)
         for n in only_b:
-            contradictions.append({"value_a": None, "value_b": n, "note": f"{n!r} in text_b only"})
+            entry = {"value_a": None, "value_b": n, "note": f"{n!r} in text_b only"}
+            (unmatched if one_sided else contradictions).append(entry)
 
         registry_conflicts: list = []
         if session_id:
@@ -990,12 +1225,15 @@ if _FASTMCP_AVAILABLE:
             recommendation = "DIVERGE — numeric values differ between the two texts"
         elif not nums_a and not nums_b:
             recommendation = "AGREE — no numeric claims to compare"
+        elif unmatched:
+            recommendation = "NO CONFLICT — values stated in only one text (see unmatched)"
         else:
             recommendation = "AGREE — numeric values consistent"
 
         return {
             "matched_claims":    matched,
             "contradictions":    contradictions,
+            "unmatched":         unmatched,
             "registry_conflicts": registry_conflicts,
             "divergence_score":  divergence_score,
             "contradiction_count": len(contradictions),

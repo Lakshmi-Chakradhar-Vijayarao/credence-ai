@@ -142,15 +142,17 @@ def regression_report(
     repo_path: str,
     evidence: EvidenceSet,
     state: Optional[RepoState] = None,
+    requirements: Optional[list[dict]] = None,
 ) -> RegressionReport:
     """
-    Load all active requirements, check each against current evidence,
-    and classify into the RegressionReport buckets.
+    Check requirements against current evidence and classify into buckets.
 
-    Uses detect_stale to identify requirements that need re-verification
-    due to file changes, and check_requirement for the actual current status.
+    When `requirements` is supplied (e.g. from _load_requirements_trusted),
+    it is used directly instead of loading from disk. Pass it to avoid loading
+    an untrusted disk copy after the caller has already applied TrustState logic.
     """
-    requirements = load_requirements(repo_path)
+    if requirements is None:
+        requirements = load_requirements(repo_path)
     if not requirements:
         return RegressionReport()
 
@@ -262,3 +264,23 @@ def print_regression_report(report: RegressionReport, verbose: bool = False) -> 
         print("  UNVERIFIED (no evidence found):")
         for r in report.still_unverified:
             print(f"    ?  {r.claim_text}")
+
+
+def evaluate_requirements(repo_path: str, requirements: list[dict]) -> RegressionReport:
+    """Run the canonical requirement check against the repository's current files."""
+    if not requirements:
+        return RegressionReport()
+    from .inspect import inspect_repo, find_evidence
+    state = inspect_repo(repo_path)
+    evidence = find_evidence(repo_path, state.changed_files)
+    return regression_report(repo_path, evidence, state, requirements=requirements)
+
+
+def violation_items(report: RegressionReport, requirements: list[dict]) -> list[dict]:
+    """Contradicted requirements as plain dicts (id, text, detail) for display."""
+    by_text = {r.get("text"): r for r in requirements}
+    out = []
+    for res in report.contradicted:
+        req = by_text.get(res.claim_text, {})
+        out.append({"id": req.get("id", "?"), "text": res.claim_text, "detail": res.evidence_detail})
+    return out

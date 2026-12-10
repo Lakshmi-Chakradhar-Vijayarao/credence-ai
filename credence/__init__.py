@@ -19,9 +19,34 @@ CLI:
     credence feedback 1|2|3      # tag last gate block as TP/FP/skip
 """
 
-from .registry import CredenceRegistry
-from .memory import CredenceMemory
-from .wrap import wrap, WrapResult, measure_fcr
+from __future__ import annotations
+
+import importlib
+
+# Hooks import ``credence.<module>`` on every tool call, which runs this file
+# first. Public names are resolved lazily so that importing the package never
+# pulls in optional heavy dependencies (``wrap`` imports the Anthropic SDK).
+_LAZY = {
+    "CredenceRegistry": ".registry",
+    "CredenceMemory": ".memory",
+    "wrap": ".wrap",
+    "WrapResult": ".wrap",
+    "measure_fcr": ".wrap",
+}
+
+
+def __getattr__(name: str):
+    mod = _LAZY.get(name)
+    if mod is None:
+        raise AttributeError(f"module 'credence' has no attribute {name!r}")
+    value = getattr(importlib.import_module(mod, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY))
+
 
 __version__ = "1.2.5"
 __all__ = [

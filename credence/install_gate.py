@@ -1,6 +1,12 @@
 """
 install_gate.py — Install the credence-gate Rust binary.
 
+DEPRECATED (2026-12-09). The Rust gate does not implement the approved-requirement
+contract (it blocks on registry word overlap and never reads requirements.json).
+It is not a supported enforcement mechanism; `credence init` installs the
+supported Python hook. This installer refuses unless --force-deprecated is given.
+See credence_gate/DEPRECATED.md.
+
 Run after `pip install credence-guard` to build and install the native
 PreToolUse hook. Requires Rust (cargo) to be installed.
 
@@ -54,7 +60,22 @@ def _install_dir() -> Path:
     return d
 
 
-def main() -> int:
+DEPRECATION_NOTICE = (
+    "credence-gate (Rust) is DEPRECATED and not a supported enforcement mechanism.\n"
+    "It does not evaluate approved requirements and blocks on registry word overlap,\n"
+    "contrary to the WARN-only policy. Use `credence init`, which installs the\n"
+    "supported Python hook (python3 -m credence.hooks).\n"
+    "See credence_gate/DEPRECATED.md. To build it anyway for comparison only:\n"
+    "    credence-install-gate --force-deprecated"
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if "--force-deprecated" not in argv:
+        print(DEPRECATION_NOTICE, file=sys.stderr)
+        return 2
+    print("WARNING: building a deprecated, unsupported gate.", file=sys.stderr)
     if not _cargo_available():
         print("❌  cargo not found. Install Rust from https://rustup.rs then re-run.")
         print("    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh")
@@ -95,7 +116,7 @@ def main() -> int:
         "hooks": [{"type": "command", "command": "python3 -m credence.observer"}]
       }],
       "PreToolUse": [{
-        "matcher": "Write|Edit|Bash|NotebookEdit",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
         "hooks": [{"type": "command", "command": "credence-gate"}]
       }]
     }
