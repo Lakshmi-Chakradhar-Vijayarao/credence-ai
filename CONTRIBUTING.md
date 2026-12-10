@@ -1,6 +1,6 @@
 # Contributing to Credence
 
-All offline tests pass without an API key. You can contribute to the probe, registry, GTS, and Rust gate without spending anything.
+All offline tests pass without an API key. You can contribute to the probe, registry, GTS, and Python hook without spending anything.
 
 ## Setup
 
@@ -14,7 +14,7 @@ pip install -e ".[dev,mcp]"
 
 ```bash
 # Full test suite — no API key needed
-pytest tests/ -q                      # 829 tests
+python -m pytest -q                   # includes tests/tests.py; counts in README › Development
 
 # Smoke test — verifies install and enforcement path
 credence demo
@@ -36,8 +36,8 @@ credence/mcp_server.py        — 17-tool MCP server
 credence/observer.py          — UserPromptSubmit hook
 credence/hooks.py             — PreToolUse enforcement gate
 credence/memory.py            — cross-session persistence
-credence_gate/src/main.rs     — Rust PreToolUse hook (faster alternative)
-tests/                        — 829 tests (pytest)
+credence_gate/src/main.rs     — DEPRECATED Rust hook, kept for history (see credence_gate/DEPRECATED.md)
+tests/                        — pytest suite (+ legacy tests/tests.py run as one item)
 evals/                        — validation studies (some require API key)
 ```
 
@@ -50,7 +50,7 @@ evals/                        — validation studies (some require API key)
 - Generation-Time Scanner (`_scan_output_for_constraints`)
 - Consistency Enforcer matching (`_direct_constraint_matches`)
 - Cross-session memory (snapshot, recall)
-- All 829 tests (`pytest tests/ -q`)
+- The full suite (`python -m pytest -q`)
 
 **Requires API key:**
 - `ContextManager.chat()` (calls Opus 4.7)
@@ -65,7 +65,6 @@ evals/                        — validation studies (some require API key)
 - Expand `_UNCERTAINTY_MARKERS` in `context_manager.py` (currently 423 terms) — add domain-specific hedging language for medical, legal, financial domains
 - Expand `_CE_DOMAIN_SYNONYMS` in `context_manager.py` — add synonym clusters for new domains
 - Improve GTS prose scanning — better sentence boundary detection
-- Rust gate performance improvements
 - New unit tests for edge cases
 
 **Requires API key:**
@@ -84,6 +83,6 @@ evals/                        — validation studies (some require API key)
 ## Reporting Issues
 
 Use the GitHub issue templates. Include:
-- Which layer failed (probe / Truth Buffer / GTS / Rust gate / memory)
+- Which layer failed (probe / Truth Buffer / GTS / hook / memory)
 - The uncertain constraint text that triggered (or didn't trigger) the behavior
 - Python version and `pip show credence-guard` output

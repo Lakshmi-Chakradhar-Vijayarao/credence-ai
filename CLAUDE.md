@@ -17,6 +17,8 @@ session_id = hashlib.md5(os.getcwd().encode()).hexdigest()[:8] + "_" + str(int(t
 # e.g. "a3f9c1b2_1746400000"
 ```
 Keep it consistent across all tool calls in the conversation. Never ask the user to provide one.
+It is a label: the MCP tools also retrieve open claims by repository, so claims the hooks registered under
+Claude Code's own session id are visible even though this id differs.
 
 ---
 
@@ -60,7 +62,7 @@ This hint is shown when the gate fires so the user knows exactly where to look.
 ### On Every User Message — autoverify
 
 **ALWAYS** call `credence_autoverify(text=user_message, session_id=session_id)` on every user message.
-This is zero-API, ~1ms. It catches "actually it's X", "confirmed: Y", "I checked, Z" and auto-marks matching constraints verified. No manual work required.
+This is zero-API, ~1ms. It catches "actually it's X", "confirmed: Y", "I checked, Z". Matching constraints are marked verified only when the text is the user's own captured message; otherwise they are listed in `proposed_ids` and stay unverified until the user runs `credence confirm <id>`. Pass the user's message verbatim. Hedged statements ("I think", "probably") never confirm anything.
 
 ---
 
@@ -68,16 +70,24 @@ This is zero-API, ~1ms. It catches "actually it's X", "confirmed: Y", "I checked
 
 **ALWAYS** call `credence_gate` BEFORE: `Write`, `Edit`, `Bash` (when writing files or running scripts), any deploy or execute action.
 
+For `Write` and `Edit` calls on YAML / TOML / JSON config files, also pass the proposed content so the gate can check it against enforced requirements:
 ```
 credence_gate(
     tool_name=<"Write"|"Edit"|"Bash"|"deploy"|...>,
     arguments_summary=<brief description of what you're about to write/run>,
-    session_id=session_id
+    session_id=session_id,
+    file_path=<absolute path of the file being written, if applicable>,
+    proposed_content=<full text that will be written, if applicable>
 )
 ```
 
-- If `proceed == False`: STOP. For each constraint in `blocked_by`, show the user: the `content`, and the `how_to_verify` hint. Ask them to verify those values first, then call `credence_verify`. Do not proceed with the write.
-- If `proceed == True`: continue.
+**Two-tier response:**
+
+- **`proceed == False` (BLOCK):** A formal enforced requirement is contradicted. STOP. For each item in `blocked_by`, show the user the `content` and `how_to_verify` hint. Ask them to verify those values first, then call `credence_verify`. Do not proceed with the write.
+- **`proceed == True` with `warnings` list (WARN):** Unverified registry constraints overlap the proposed action. The action may proceed, but surface each warning to the user so they are aware. The ghost constraint remains recorded as UNVERIFIED — it is NOT cleared just because you are allowed to proceed. Use `credence_constraints` to show what is still pending.
+- **`proceed == True` with no warnings:** No issues detected. Continue.
+
+**Ghost constraint note:** When verification abstains (evidence is externally unverifiable or not yet checked), the constraint stays UNVERIFIED in the registry. Do not mark it verified on the basis that the action was allowed. Unknown = unverified until the user confirms.
 
 ---
 
@@ -117,10 +127,12 @@ credence_verify(
     constraint_id=<id>,
     verified_value=<confirmed value>,
     session_id=session_id,
-    evidence=<where confirmed — e.g. "Stripe dashboard 2026-05-04">,
+    evidence=<the user's exact words, copied from their message>,
     source="user"
 )
 ```
+
+**You cannot verify on your own say-so.** `credence_verify` and `credence_autoverify` mark a claim verified only when the evidence text matches something the user actually typed in this project (captured by the prompt hook). Anything else is recorded as *proposed* (`status: "proposed"`) and the claim stays unverified. When that happens, tell the user and ask them to run `credence confirm <id>` in their own terminal. Do not paraphrase the user's words into `evidence`, and never present a proposed value as verified. The user's message must also name the claim: "Actually it is 60." carries a value but no subject, so it verifies nothing (`basis: "user_unnamed"`). Ask the user which claim they mean.
 
 ---
 

@@ -1,196 +1,122 @@
 # Credence
 
-AI doesn't remember what it wasn't sure about. Credence does.
+Credence helps AI coding agents remember your decisions, catch supported requirement violations and verify their work against evidence that still applies.
 
 [![PyPI](https://img.shields.io/pypi/v/credence-guard)](https://pypi.org/project/credence-guard/)
 [![CI](https://github.com/Lakshmi-Chakradhar-Vijayarao/credence-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Lakshmi-Chakradhar-Vijayarao/credence-ai/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/pypi/pyversions/credence-guard)](https://pypi.org/project/credence-guard/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
+It works with Claude Code today. Everything runs locally; nothing is sent anywhere.
+
+---
+
+## What it does, in plain terms
+
+**It remembers what you weren't sure about.** When you tell the agent "I think the vendor rate limit is 100 a minute", Credence records that as an *unverified* statement. In the next session, the agent is told it is still unverified — not a fact.
+
+**It stops edits that break rules you approved.** You save a rule such as "`rate_limit` in `config.yaml` must not exceed 60" and approve it in your terminal. If the agent later tries to write `rate_limit: 100` (Write, Edit or MultiEdit), the edit is blocked before it happens and the agent is told why. If Credence cannot read the value an action would write to a protected file (a Bash command or notebook edit naming the file, `60s`, unparseable content), it blocks as *unevaluable*: a fail-closed stop, not evidence of a violation. The block message says which applies.
+
+**It checks an agent's "all tests pass" against a real run.** `credence test` runs pytest and records the result together with a fingerprint of your source files. If files change afterwards, that result is marked stale, and a later "all tests pass" claim is not accepted on its strength.
+
+**The agent cannot mark its own claims as verified.** Only you can confirm a value — by saying so in your own message (naming both what it is and the value, e.g. "I checked: the rate limit is 100 per minute"), or by running `credence confirm` in your terminal. A message like "Actually it is 60." doesn't say what it refers to, so it confirms nothing. Anything the agent submits as evidence is shown as *proposed by the agent* until you confirm it.
+
+---
+
+## Quickstart
+
+Requires Python 3.11+, git, and Claude Code.
+
+> **Public release vs this repository.** `pip install credence-guard` installs the published PyPI release (1.2.5). That release does **not** include the 2026-12-09 maintenance changes this README describes: third-person confirmations not counting, UNEVALUABLE blocks, Bash/NotebookEdit coverage, and the Rust gate deprecation. Those exist only in this repository's working tree and in a local, unpublished maintenance build, `1.2.5+maint.20261209` (see `research/audit/MAINTENANCE_CLOSURE_2026-12-09.md`). A public release including them has been deferred.
+
 ```bash
 pip install credence-guard
-credence demo   # 30-second smoke test, no API key required
+cd your-project            # a git repository
+credence init              # shows exactly what it will change, then asks
+credence doctor            # is it installed, configured, and actually running?
+credence suggest           # candidate rules from your config files (nothing is saved)
 ```
 
-The package depends on `fastmcp` (for the Claude Code MCP server); everything else is standard library.
-
----
-
-## The problem
-
-You say: *"The rate limit is probably around 50 — I haven't confirmed it yet."*
-
-Fifteen turns later, Claude writes:
-
-```python
-RATE_LIMIT = 50   # no warning. no flag. shipped.
-```
-
-The API rejects every request at 2am. The real limit was 10. Claude forgot you weren't sure.
-
-This isn't hallucination. The model reproduced exactly what it read. What it read had the qualifier stripped — by context compression, fifteen turns back.
-
----
-
-## What Credence does
-
-Tracks uncertain values the moment you state them. Blocks writes that embed those values until you confirm them.
-
-```
-you say "rate limit is probably 50"
-    → observer registers it (before Claude responds)
-    → Claude writes: RATE_LIMIT = 50  # ⚠ CREDENCE[unverified]
-    → write blocked until you confirm
-```
-
-Every other tool warns. Credence enforces.
-
----
-
-## What it looks like
-
-```python
-# Claude generates this. Credence intercepts before it ships.
-
-class StripeClient:
-    API_VERSION  = "2023-10-16"  # ⚠⚠ CREDENCE[stale]: API date versions change on release — verify before shipping
-    RATE_LIMIT   = 100           # ⚠  CREDENCE[unverified]: I think Stripe rate limit is around 100 req/min
-    TOKEN_EXPIRY = 3600          # ⚠⚠ CREDENCE[stale]: Token/session lifetime values are set by the vendor — verify
-    MAX_RETRIES  = 3
-    TIMEOUT_MS   = 5000
-```
-
-```
-credence: blocked Edit — 2 unverified value(s)
-  → I think Stripe rate limit is around 100 req/min | TOKEN_EXPIRY = 3600
-  Verify first, then retry. Use credence_constraints to see all pending.
-```
-
-After you confirm: `"Confirmed — rate limit is 100 req/min per stripe.com/docs"` → gate clears.
-
-![Gate demo](demo/gate_demo.gif)
-
----
-
-## Setup
-
-**1. Add to `.mcp.json`:**
-```json
-{ "mcpServers": { "credence": { "command": "credence-server" } } }
-```
-
-**2. Add to `.claude/settings.json`:**
-```json
-{
-  "hooks": {
-    "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "python3 -m credence.observer" }] }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "Write|Edit|Bash|NotebookEdit",
-        "hooks": [{ "type": "command", "command": "python3 -m credence.hooks" }]
-      }
-    ]
-  }
-}
-```
-
-Done. No API key required.
-
-> **Registry:** Credence creates `epistemic_registry.db` in your working directory. Add `*.db` to your `.gitignore`, or set `CREDENCE_DB=~/.credence/registry.db` to keep it global.
->
-> **Session tracking:** Set `CREDENCE_SESSION_ID=my-project` to keep constraints stable across directory changes and terminal restarts.
->
-> **Event log:** The gate writes block/allow events to `~/.credence/events.jsonl` (local only, never sent anywhere). Set `CREDENCE_NO_LOG=1` to disable.
->
-> **Constraint cap:** The registry allows up to 500 constraints per session by default. Override with `CREDENCE_MAX_CONSTRAINTS=<n>`.
-
----
-
-## How it works
-
-Two layers, neither requires model cooperation:
-
-| Layer | Hook | Role |
-|---|---|---|
-| Observer | `UserPromptSubmit` | Passive listener — registers uncertain values before Claude generates anything |
-| Gate | `PreToolUse` | Blocks writes that embed unverified values |
-
-The observer fires before the model processes your message. If you say "I think the rate limit is 50", the registry has that entry before Claude generates a single token.
-
----
-
-## What gets blocked
-
-```
-credence: blocked Edit — 2 unverified value(s)
-  → rate limit is probably 50 req/min | token expires in 3600s
-  Verify first, then retry. Use credence_constraints to see all pending.
-```
-
-Once verified, the gate clears.
-
----
-
-## What Credence does NOT do
-
-- Does not verify facts — it cannot tell you if a value is correct
-- Does not catch uncertainty that was never stated
-- Does not block the model from *saying* a wrong value in prose — only from *writing* it to a file or command
-
-**Fixed (November 2026):** the gate used to enforce only when `CREDENCE_SESSION_ID` was set, because the observer and the gate disagreed on the session id and the Rust gate read a different database variable. Now the observer, the Python gate and the Rust gate all resolve the session the same way: `CREDENCE_SESSION_ID`, then Claude Code's own hook `session_id`, then an id derived from the working directory. They also resolve the database the same way: `CREDENCE_DB_PATH`, then `CREDENCE_DB`, then `CREDENCE_REGISTRY_PATH`, relative to the project directory. Matching is value-level: a constraint that states a number blocks only when that number appears in the write and at least one word is shared, so `RATE_LIMIT = 50` blocks against "rate limit is 50 req/min" but `RATE_LIMIT = 100` does not. End-to-end regression tests: `tests/unit/test_hooks_gate.py`.
-
-**Remaining limitations:**
-- Constraints registered through the MCP tool `credence_register` carry whatever `session_id` the model passes. The gates see them only if that id matches the hook session; set `CREDENCE_SESSION_ID` to pin one id.
-- The Rust gate also checks cross-session project memories and expands synonyms; the Python gate does neither.
-
----
-
-## Measured results
-
-46% of uncertainty qualifiers are stripped by Claude Haiku during context compression. Credence's probe skips compression for 100% of those segments (n=50), so no qualifier is lost.
-
-Validated across 7 open-weight models (Qwen, Mistral, Llama, Phi, Gemma) from 5 organizations: same failure mode, same block rate.
+Save a rule and approve it (approval only works in your own terminal):
 
 ```bash
-credence demo                     # smoke test, no API key
-credence stats                    # false-positive rate from real gate usage
-credence feedback 1|2|3           # tag last gate block: correct / noise / skip
-python3 -m pytest tests/ -q       # 852 tests (851 pass, 1 skipped)
-python3 -m evals.latency_report   # P50/P95/P99
+credence remember numeric_max --file config.yaml --key rate_limit --max 60
+credence approve
 ```
 
-Full methodology: [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md)
+Record test evidence and see where things stand:
+
+```bash
+credence test -- python -m pytest -q
+credence status
+```
+
+That is five commands from install to an enforced rule. See [QUICKSTART.md](QUICKSTART.md) for a walk-through with real output.
+
+To undo: `credence remove` removes only Credence's own entries from your settings. Stored project knowledge is kept unless you also pass `--delete-knowledge` and confirm by typing `delete`.
 
 ---
 
-## Project layout
+## What `credence init` changes
 
+| File | Change |
+|---|---|
+| `.claude/settings.json` | adds three hooks (prompt observer, pre-action check, post-action check); your other settings and hooks are kept |
+| `.mcp.json` | adds a `credence` MCP server so the agent can recall project knowledge |
+| `.git/info/exclude` | excludes the local `epistemic_registry.db` from git |
+
+It shows a diff first, writes a timestamped backup of every file it changes, refuses to touch a settings file that is not valid JSON, and running it twice changes nothing.
+
+Project knowledge (test receipts, resolution history) lives in `~/.credence/projects/<project-id>/` (override with `CREDENCE_HOME`). Saved rules live in `.credence/requirements.json` in your repository.
+
+---
+
+## Everyday commands
+
+| Command | What it tells you |
+|---|---|
+| `credence status` | what needs your attention: violations, unverified statements, evidence awaiting your confirmation, stale test results |
+| `credence doctor` | whether each hook has actually run recently, not just whether it is configured |
+| `credence test -- <pytest command>` | runs your tests and records a receipt bound to the current source |
+| `credence verify --claims "<agent summary>"` | checks an agent's claims against repository evidence |
+| `credence recall` | what a new agent session will be told about this project |
+| `credence confirm <id>` | confirm evidence the agent proposed (interactive only) |
+
+`credence --help` lists everything.
+
+---
+
+## Honest limits
+
+- **Only supported checks are enforced.** Rules cover numeric bounds and exact values in YAML/TOML/JSON, file presence/absence, and dependency presence/absence in lockfiles. Anything else is not checked. `credence status` says so on every run: it is not an assessment of whether your project is correct.
+- **Unverified statements are reminders, not blocks.** Credence blocks edits only for rules you saved *and* approved. Statements it notices in conversation are carried forward as unverified; they do not stop edits.
+- **Detection of uncertain statements is pattern-based.** It catches hedges ("I think", "probably"), vendor attributions and number-plus-setting statements. It misses uncertainty phrased other ways and sometimes records a statement that was not meant as a claim.
+- **Bash and notebook edits are not interpreted.** Any Bash command or notebook edit that names a protected file is blocked, including read-only ones such as `cat config.yaml`. A write that does not name the file (a script, a variable, a generated file) is not detected. Unit suffixes are not converted.
+- **Third-person confirmations do not count.** "The vendor confirmed it is 50" or "according to the docs…" verifies nothing; you confirm with "I checked: …" or `credence confirm`.
+- **The Rust `credence-gate` is deprecated.** It does not enforce approved rules; use the Python hook `credence init` installs.
+- **"Only you can confirm" is a local-machine boundary, not strong identity.** A process running as you can write the local database or drive a terminal. See [TRUST_BOUNDARY.md](TRUST_BOUNDARY.md).
+- **Test evidence covers pytest only.** Other runners are recorded but never treated as current evidence.
+- **The MCP recall is voluntary.** Hooks run automatically; whether the agent calls the recall tool depends on the agent. `credence doctor` reports it as unconfirmed for that reason.
+- **Claude Code only.** Other agents are not integrated.
+
+Full list: [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). What each verdict means: [VERIFICATION_CONTRACT.md](VERIFICATION_CONTRACT.md).
+
+---
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+python -m pytest -q          # 2026-12-09: 1,226 passed, 1 skipped (legacy tests/tests.py: 289 passed, 0 failed, 12 skipped)
 ```
-credence/         pip-installable package
-  observer.py     passive UserPromptSubmit hook
-  hooks.py        PreToolUse enforcement gate
-  mcp_server.py   17-tool MCP server
-  registry.py     SQLite constraint store
-  memory.py       cross-session persistence
-tests/            852 tests
-evals/            validation studies + multi-model benchmarks
-docs/             technical report, architecture, ETP spec
-credence_gate/    Rust gate (alternative to Python hooks.py)
-experimental/     Phase 2 work — not yet shipped
-paper/            Research paper draft + figures
-```
+
+This one command is the validation workflow: it includes the legacy script suite `tests/tests.py` as a single item (`tests/unit/test_legacy_suite.py`), which fails if any legacy check fails. `tests/stress_full.py` is retired (written for APIs removed in May 2026) and is not part of this workflow. Tests run in a temporary home directory, cannot open a registry outside it, and fail the run if the repository registry or your real `~/.credence` changes (see `tests/conftest.py`).
 
 ---
 
 ## Research
 
-The scientific basis for Credence is documented in `paper/` (EQL / EQLR / FCR).
-
-The companion geometry thesis — on confabulation detection and why the detection
-axis is dissociable from the causal control axis — lives in a separate repo:
-→ **[Detection Without Control](https://github.com/Lakshmi-Chakradhar-Vijayarao/detection-without-control)**
+The research background (EQL / EQLR / FCR) is in `paper/` and [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md). The companion work on confabulation detection lives in a separate repository: **[Detection Without Control](https://github.com/Lakshmi-Chakradhar-Vijayarao/detection-without-control)**.
 
 ---
 
