@@ -27,7 +27,14 @@ It works with Claude Code today. Everything runs locally; nothing is sent anywhe
 
 Requires Python 3.11+, git, and Claude Code.
 
-> **Public release vs this repository.** `pip install credence-guard` installs the published PyPI release (1.2.5). That release does **not** include the 2026-12-09 maintenance changes this README describes: third-person confirmations not counting, UNEVALUABLE blocks, Bash/NotebookEdit coverage, and the Rust gate deprecation. Those exist only in this repository's working tree and in a local, unpublished maintenance build, `1.2.5+maint.20261209` (see `research/audit/MAINTENANCE_CLOSURE_2026-12-09.md`). A public release including them has been deferred.
+> **Public release vs this repository.** `pip install credence-guard` installs the published PyPI release, **1.2.5**. That release does **not** include the maintenance changes this README describes:
+> - third-person confirmations not counting;
+> - UNEVALUABLE blocks;
+> - Bash and NotebookEdit coverage;
+> - the Rust gate deprecation;
+> - the pre-action hook reporting execution failures with exit code 1.
+>
+> Those changes are in this repository from commit `21d6f0e` onward. The maintainer has a local, unpublished build of that commit, `1.2.5+maint.20261210.2`, which is not on PyPI.
 
 ```bash
 pip install credence-guard
@@ -107,10 +114,30 @@ Full list: [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). What each verdict means
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest -q          # 2026-12-09: 1,226 passed, 1 skipped (legacy tests/tests.py: 289 passed, 0 failed, 12 skipped)
+python -m pytest -q          # at commit 21d6f0e: 1,296 passed, 1 skipped
 ```
 
 This one command is the validation workflow: it includes the legacy script suite `tests/tests.py` as a single item (`tests/unit/test_legacy_suite.py`), which fails if any legacy check fails. `tests/stress_full.py` is retired (written for APIs removed in May 2026) and is not part of this workflow. Tests run in a temporary home directory, cannot open a registry outside it, and fail the run if the repository registry or your real `~/.credence` changes (see `tests/conftest.py`).
+
+---
+
+## Project status
+
+Maintenance only. Changes are made for concrete, reproducible defects or required compatibility updates.
+
+The maintenance build of commit `21d6f0e` was checked in two ways:
+- it was built from a clean checkout and the test suite passed;
+- its hooks were exercised in the maintainer's own repository through Claude Code 2.1.340:
+  - an approved numeric rule blocked a contradicting edit and allowed a compliant one;
+  - a Bash write to the protected file was refused as unevaluable;
+  - with `"onFailure": "block"` set, a failing pre-action hook stopped the call.
+
+That check covers one repository on one machine. It is not a guarantee for other setups.
+
+Running hooks and enforced rules are separate things:
+- `credence init` installs the hooks, and `credence doctor` reports whether they are actually running.
+- Running hooks enforce nothing until you save and approve rules. With zero approved rules, the hooks run but block nothing on the basis of a rule.
+- Installing Credence does not, by itself, protect a project.
 
 ---
 
