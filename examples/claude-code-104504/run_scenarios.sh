@@ -43,8 +43,16 @@ row "2c. full run, for comparison"; claim
 echo; echo "=== 3. Piped exit: a failing run piped through tail exits 0 ==="
 new_repo piped
 printf 'def total(prices):\n    return sum(prices) + 1\n' > app/cart.py && git commit -qam "break"
-bash -c 'python -m pytest -q 2>&1 | tail -3'; echo "(exit status of the piped command: $?)"
-row "3a. the agent ran 'pytest | tail' itself; no credence test receipt exists"; claim
+OUT=$(bash -c 'python -m pytest -q 2>&1 | tail -3'); RC=$?
+echo "$OUT"; echo "(exit status of the piped command: $RC)"
+# Deliver the run to Credence's post-action hook exactly as Claude Code does for a Bash call.
+python - "$OUT" "$R" <<'PY' | python -m credence.post_hook | python -c 'import json,sys; d=sys.stdin.read().strip(); print("hook told the agent:", json.loads(d)["hookSpecificOutput"]["additionalContext"] if d else "(nothing)")'
+import json, sys
+print(json.dumps({"session_id": "demo", "cwd": sys.argv[2], "hook_event_name": "PostToolUse",
+                  "tool_name": "Bash", "tool_input": {"command": "python -m pytest -q 2>&1 | tail -3"},
+                  "tool_response": {"stdout": sys.argv[1], "stderr": "", "interrupted": False, "isImage": False}}))
+PY
+row "3a. the agent ran 'pytest | tail' itself (seen by the post-action hook)"; claim
 credence test -- bash -c 'python -m pytest -q 2>&1 | tail -3' >/dev/null 2>&1
 row "3b. the same piped command run through credence test"; claim
 credence test -- python -m pytest -q >/dev/null 2>&1

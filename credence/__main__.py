@@ -918,6 +918,28 @@ def _apply_test_receipts(results, claims, repo_path: str) -> None:
         receipts = [r for r in ks.list_test_receipts() if r.get("status") != "SUPERSEDED"]
     except Exception:
         return
+    from credence.knowledge import AGENT_RUN_PREFIX
+    agent_runs = [r for r in receipts if str(r.get("invocation") or "").startswith(AGENT_RUN_PREFIX)]
+    receipts = [r for r in receipts if r not in agent_runs]
+    # The agent's own test run (observed by the post-action hook) can only count against a
+    # pass claim: a failure it printed, on the current source and newer than the latest
+    # `credence test` receipt, contradicts "all tests pass". It never verifies one.
+    newest_own = receipts[0].get("created_at") if receipts else ""
+    failing = [r for r in agent_runs if r.get("status") == "CURRENT"
+               and ((r.get("failed") or 0) or (r.get("errors") or 0))
+               and str(r.get("created_at") or "") >= str(newest_own or "")]
+    if failing:
+        a = failing[0]
+        cmd = str(a.get("invocation"))[len(AGENT_RUN_PREFIX):]
+        for res, claim in tp:
+            res.status = VerificationStatus.CONTRADICTED
+            res.evidence_path = f"agent's own test run {a.get('receipt_id')}"
+            res.evidence_detail = (f"The agent's own test run on the current source printed "
+                                   f"{a.get('passed') or 0} passed, {a.get('failed') or 0} failed, "
+                                   f"{a.get('errors') or 0} errors (command: {cmd[:120]}; exit status "
+                                   f"{a.get('exit_code')}). The tests did not all pass; the cause is not established.")
+            res.severity = "high"
+        return
     if not receipts:
         return
     rec = receipts[0]

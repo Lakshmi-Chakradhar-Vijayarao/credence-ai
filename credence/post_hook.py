@@ -68,7 +68,57 @@ def main() -> int:
     return rc
 
 
+def _bash_output(resp) -> tuple[str, int | None]:
+    """(output text, exit code if known) from a Bash tool_response.
+
+    Documented shape: {"stdout", "stderr", "interrupted", "isImage"}. A failed call may
+    arrive as a string whose first line is "Exit code N"."""
+    import re
+    if isinstance(resp, dict):
+        return f"{resp.get('stdout') or ''}\n{resp.get('stderr') or ''}", 0
+    if isinstance(resp, str):
+        m = re.match(r"\s*Exit code (-?\d+)", resp)
+        return resp, (int(m.group(1)) if m else None)
+    return "", None
+
+
+def _observe_bash(payload: dict, inactive: list) -> int:
+    """Record the agent's own pytest run when its printed summary shows failures.
+
+    Piping (`pytest | tail`) makes the command exit 0 even when tests fail; the summary
+    line still shows the failures, so that line decides. Passing agent runs are not
+    recorded: only `credence test` can support a claim that tests pass."""
+    tool_input = payload.get("tool_input") or {}
+    command = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
+    repo_path = payload.get("cwd") or os.getcwd()
+    try:
+        from credence.knowledge import is_pytest_command, record_agent_test_run
+        if not command or not is_pytest_command(command):
+            return 0
+        output, exit_code = _bash_output(payload.get("tool_response"))
+        parsed = record_agent_test_run(command, output, exit_code, repo_path,
+                                       str(payload.get("session_id") or ""))
+    except Exception as exc:
+        msg = f"{type(exc).__name__}: {exc}"
+        print(f"Credence post-action test observation inactive: {msg}", file=sys.stderr)
+        inactive.append(msg)
+        return 0
+    if not parsed:
+        return 0
+    note = (f"[post-action] credence: this test run's summary reports {parsed.get('failed') or 0} failed "
+            f"and {parsed.get('errors') or 0} errors")
+    if exit_code == 0:
+        note += " although the command exited 0 (a pipe can hide pytest's exit status)"
+    note += (". Recorded: `credence verify` will report a claim that all tests pass as contradicted "
+             "until the source changes or `credence test` records a passing run.")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}}))
+    return 0
+
+
 def _main(payload: dict, inactive: list) -> int:
+
+    if payload.get("tool_name") == "Bash":
+        return _observe_bash(payload, inactive)
 
     tool_input = payload.get("tool_input", payload.get("input", {}))
     file_path  = tool_input.get("file_path", "")

@@ -962,6 +962,65 @@ def _is_test_file(path: str) -> bool:
     return path.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
+def _pytest_tokens(command: str) -> tuple[list[str], Optional[int]]:
+    """Split a command and return (tokens, index after the pytest token) or (tokens, None)."""
+    import shlex
+    try:
+        tokens = shlex.split(command or "")
+    except ValueError:
+        tokens = (command or "").split()
+    for i, tok in enumerate(tokens):
+        base = os.path.basename(tok.strip("();&|"))
+        if re.fullmatch(r"py\.test|pytest(-?\d+(\.\d+)*)?", base):
+            return tokens, i + 1
+    return tokens, None
+
+
+def is_pytest_command(command: str) -> bool:
+    return _pytest_tokens(command)[1] is not None
+
+
+# Receipts recorded from the agent's own Bash test runs (observed by the post-action hook)
+# carry this prefix in `invocation`. They can only count AGAINST a test-pass claim:
+# a failure they show contradicts "all tests pass"; a pass they show never verifies it.
+AGENT_RUN_PREFIX = "agent-run: "
+
+
+def record_agent_test_run(command: str, output: str, exit_code: Optional[int],
+                          repo_path: str, session_id: str = "") -> Optional[dict]:
+    """
+    Record a pytest run the agent made itself (e.g. `pytest | tail`) when its printed
+    summary reports failures or errors. Returns the parsed counts when recorded, else None.
+
+    The exit status of a piped command is the last command's (often 0), so the verdict
+    comes from pytest's summary line in the output, not from the exit code.
+    """
+    if not is_pytest_command(command):
+        return None
+    parsed = _parse_pytest_output(output or "")
+    if not parsed.get("parse_success"):
+        return None
+    if not ((parsed.get("failed") or 0) or (parsed.get("errors") or 0)):
+        return None  # a pass the agent ran itself is never evidence for a pass
+    fp = _tree_fingerprint(repo_path)
+    store = KnowledgeStore.for_repo(repo_path)
+    store.save_test_receipt(
+        session_id=session_id or "agent",
+        invocation=AGENT_RUN_PREFIX + (_redact(command) or ""),
+        repo_path=repo_path,
+        head_sha_before=_git_head(repo_path), head_sha_after=_git_head(repo_path),
+        dirty_before=_git_dirty(repo_path), dirty_after=_git_dirty(repo_path),
+        source_fp_before=fp, source_fp_after=fp,
+        test_fp=_get_test_fp(repo_path), config_fp=_get_pytest_config_fp(repo_path),
+        exit_code=exit_code if exit_code is not None else 0,
+        passed=parsed.get("passed"), failed=parsed.get("failed"), errors=parsed.get("errors"),
+        skipped=parsed.get("skipped"), total=parsed.get("total"),
+        parse_success=True, artifact_digest=hashlib.sha256((output or "").encode()).hexdigest(),
+        python_version=None, pytest_version=None, platform=None,
+    )
+    return parsed
+
+
 def narrowed_run_reason(invocation: str, repo_path: str) -> Optional[str]:
     """
     Return a reason when a pytest invocation ran only part of the suite, else None.
@@ -971,17 +1030,7 @@ def narrowed_run_reason(invocation: str, repo_path: str) -> Optional[str]:
     repository. Only narrowing that is visible in the command is detected; filters
     set through config (addopts) or PYTEST_ADDOPTS are not.
     """
-    import shlex
-    try:
-        tokens = shlex.split(invocation or "")
-    except ValueError:
-        tokens = (invocation or "").split()
-    start = None
-    for i, tok in enumerate(tokens):
-        base = os.path.basename(tok)
-        if base in ("pytest", "py.test") or base.startswith("pytest") and base[6:7] in ("", "-", "."):
-            start = i + 1
-            break
+    tokens, start = _pytest_tokens(invocation)
     if start is None:
         return None  # not a recognisable pytest command: scope cannot be judged from it
     args = tokens[start:]

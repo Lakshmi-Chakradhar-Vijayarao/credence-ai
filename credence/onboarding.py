@@ -31,7 +31,7 @@ HOOK_MODULES = {
 HOOK_MATCHERS = {
     "UserPromptSubmit": None,
     "PreToolUse": "Write|Edit|MultiEdit|NotebookEdit|Bash",
-    "PostToolUse": "Write|Edit|MultiEdit",
+    "PostToolUse": "Write|Edit|MultiEdit|Bash",
 }
 HOOK_LABELS = {
     "UserPromptSubmit": ("observer", "Observer hook (assumptions)"),
@@ -193,7 +193,25 @@ def plan_init(root: str, python: Optional[str] = None) -> tuple[list[FileChange]
         if existing:
             ok, why = interpreter_ok(_command_python(existing[0]))
             if ok:
-                notes.append(f"{label}: already configured")
+                # Upgrade the matcher of Credence's own group (e.g. 1.3.2 adds Bash to
+                # PostToolUse). A group shared with other hooks is never changed.
+                want_m = HOOK_MATCHERS[event]
+                updated = False
+                for g in groups:
+                    hs = [h for h in (g.get("hooks", []) or []) if isinstance(h, dict)]
+                    if not any(is_owned_command(h.get("command", "")) for h in hs):
+                        continue
+                    if not want_m or g.get("matcher") == want_m:
+                        continue
+                    if all(is_owned_command(h.get("command", "")) for h in hs):
+                        g["matcher"] = want_m
+                        desc.append(f"{label}: update matcher to \"{want_m}\"")
+                        updated = True
+                    else:
+                        notes.append(f"{label}: matcher is \"{g.get('matcher')}\"; expected \"{want_m}\" "
+                                     f"(group is shared with other hooks, so not changed)")
+                if not updated:
+                    notes.append(f"{label}: already configured")
                 continue
             # Repair Credence's own broken entry in place; never touch others.
             for g in groups:

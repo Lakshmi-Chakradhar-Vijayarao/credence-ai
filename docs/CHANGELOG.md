@@ -6,6 +6,25 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.3.2] — 2026-12-11
+
+### Added
+- **The agent's own pytest runs now count against a "tests pass" claim.**
+  - The post-action hook now also runs after Bash commands. When a command runs pytest, it reads pytest's summary line from the command's output.
+  - If that line reports failures or errors, the run is recorded. `credence verify` then reports "All tests pass." as CONTRADICTED until the source changes or `credence test` records a passing run.
+  - This covers `pytest | tail`, where the pipe makes the command exit 0 although tests failed. The hook also tells the agent at once that the summary shows failures.
+  - A passing run the agent made itself is not recorded and never verifies a claim; only `credence test` can.
+
+### Upgrading
+- Run `credence init` again in each repository. It updates the post-action hook's matcher from `Write|Edit|MultiEdit` to `Write|Edit|MultiEdit|Bash`. If you put that hook in a group shared with your own hooks, `init` leaves it unchanged and tells you.
+
+### Known limitations
+- If the output is cut so that pytest's summary line is missing (for example `| head -5` or `| grep -c`), the run cannot be read and is not recorded.
+- Only pytest is read. Other runners (`npm test`) are not.
+- Exactly when Claude Code delivers a Bash call that exits non-zero to PostToolUse is not documented. Both documented shapes (the output object and an "Exit code N" string) are handled.
+
+---
+
 ## [1.3.1] — 2026-12-11
 
 ### Fixed
