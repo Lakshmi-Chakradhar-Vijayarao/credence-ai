@@ -6,6 +6,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [Unreleased]
+
+### Fixed (Windows, found by the new Windows CI job)
+- Commands no longer fail with `UnicodeEncodeError` when their output is piped or redirected. The CLI now writes UTF-8.
+- `credence approve` and other interactive prompts no longer treat stdin redirected from `NUL` as a terminal; they now also require a real console.
+- `credence postcheck`, artifact checks and `credence init` diffs no longer crash when a file is on a different drive from the repository.
+
 ## [1.3.2] — 2026-12-11
 
 ### Added

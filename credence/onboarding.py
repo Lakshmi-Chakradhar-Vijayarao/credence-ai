@@ -154,7 +154,10 @@ class FileChange:
         return self.before != self.after
 
     def diff(self, root: str) -> str:
-        rel = os.path.relpath(self.path, root)
+        try:
+            rel = os.path.relpath(self.path, root)
+        except ValueError:   # Windows: e.g. user settings on C: and the repository on D:
+            rel = self.path
         a = (self.before or "").splitlines(keepends=True)
         b = self.after.splitlines(keepends=True)
         return "".join(difflib.unified_diff(a, b, f"a/{rel}" if self.before is not None else "/dev/null",

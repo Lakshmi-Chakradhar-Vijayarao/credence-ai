@@ -401,7 +401,10 @@ def _verify_test_claim(claim: Claim, evidence: EvidenceSet, state: Optional[Repo
     # KNOWN_LIMITATIONS L23). Only uncommitted changes are checked.
     if state is not None and os.path.exists(artifact.path) and state.uncommitted_files:
         artifact_mtime = os.path.getmtime(artifact.path)
-        artifact_relpath = os.path.relpath(artifact.path, state.repo_path)
+        try:
+            artifact_relpath = os.path.relpath(artifact.path, state.repo_path)
+        except ValueError:   # Windows: artifact on a different drive from the repository
+            artifact_relpath = artifact.path
         _SRC_EXTS = {".py", ".js", ".ts", ".go", ".rs", ".java", ".cs", ".cpp", ".c", ".rb",
                      ".kt", ".swift", ".toml", ".cfg", ".ini", ".json", ".yaml", ".yml"}
         _SKIP_PREFIXES = (".credence/", "artifacts/", "test-results/", ".pytest_cache/", "__pycache__/")

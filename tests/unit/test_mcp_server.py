@@ -187,6 +187,8 @@ class TestApproveInteractiveGuard:
         _write_requirements(repo, [req])
 
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+        monkeypatch.setattr("credence.integrity.stream_is_terminal", lambda s: s.isatty())   # bypass the Windows console check
         monkeypatch.setattr("builtins.input", lambda _prompt: "yes")
 
         count = ci.approve_current_state(str(repo))
@@ -209,6 +211,8 @@ class TestApproveInteractiveGuard:
         _write_requirements(repo, [_req("req-x")])
 
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+        monkeypatch.setattr("credence.integrity.stream_is_terminal", lambda s: s.isatty())   # bypass the Windows console check
         # User types something other than "yes"
         monkeypatch.setattr("builtins.input", lambda _prompt: "y")
 
@@ -245,6 +249,8 @@ class TestApproveRaceGuard:
             return "yes"
 
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+        monkeypatch.setattr("credence.integrity.stream_is_terminal", lambda s: s.isatty())   # bypass the Windows console check
         monkeypatch.setattr("builtins.input", input_that_modifies_file)
 
         with pytest.raises(SystemExit) as exc_info:
@@ -265,6 +271,8 @@ class TestApproveRaceGuard:
         _write_requirements(repo, [req])
 
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+        monkeypatch.setattr("credence.integrity.stream_is_terminal", lambda s: s.isatty())   # bypass the Windows console check
         monkeypatch.setattr("builtins.input", lambda _: "yes")
 
         count = ci.approve_current_state(str(repo))
@@ -288,6 +296,8 @@ class TestApproveAtomicWrite:
         _write_requirements(repo, [req])
 
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+        monkeypatch.setattr("credence.integrity.stream_is_terminal", lambda s: s.isatty())   # bypass the Windows console check
         monkeypatch.setattr("builtins.input", lambda _: "yes")
 
         ci.approve_current_state(str(repo))
@@ -314,6 +324,8 @@ class TestApproveAtomicWrite:
         _write_requirements(repo, [req])
 
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+        monkeypatch.setattr("credence.integrity.stream_is_terminal", lambda s: s.isatty())   # bypass the Windows console check
         monkeypatch.setattr("builtins.input", lambda _: "yes")
 
         ci.approve_current_state(str(repo))

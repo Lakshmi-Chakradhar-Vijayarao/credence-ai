@@ -749,7 +749,11 @@ def run_postcheck(repo_path: str, file_path: str, verbose: bool = False) -> None
     receipts = evaluate_proposed_content(file_path, actual_text, repo_path)
 
     _hr("═")
-    print(f"  Credence PostCheck — {os.path.relpath(file_path, repo_path)}")
+    try:
+        shown = os.path.relpath(file_path, repo_path)
+    except ValueError:   # Windows: file and repository on different drives
+        shown = file_path
+    print(f"  Credence PostCheck — {shown}")
     _hr()
 
     if not receipts:
