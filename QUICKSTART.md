@@ -1,6 +1,6 @@
 # Credence Quickstart
 
-About five minutes. You need Python 3.11+, a git repository, and Claude Code. The output below is real, from Credence 1.2.5 in a fresh repository (paths shortened).
+About five minutes. You need Python 3.11+, a git repository, and Claude Code. The output below is real, from the Credence maintenance build (`1.2.5+maint`, the source released as 1.3.0) in a fresh repository (paths shortened).
 
 ## 1. Install
 

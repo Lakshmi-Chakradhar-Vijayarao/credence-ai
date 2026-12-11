@@ -27,14 +27,10 @@ It works with Claude Code today. Everything runs locally; nothing is sent anywhe
 
 Requires Python 3.11+, git, and Claude Code.
 
-> **Public release vs this repository.** `pip install credence-guard` installs the published PyPI release, **1.2.5**. That release does **not** include the maintenance changes this README describes:
-> - third-person confirmations not counting;
-> - UNEVALUABLE blocks;
-> - Bash and NotebookEdit coverage;
-> - the Rust gate deprecation;
-> - the pre-action hook reporting execution failures with exit code 1.
->
-> Those changes are in this repository from commit `21d6f0e` onward. The maintainer has a local, unpublished build of that commit, `1.2.5+maint.20261210.2`, which is not on PyPI.
+> **Version note.** This README describes **1.3.0**. Until 1.3.0 is on PyPI, `pip install credence-guard` installs **1.2.5** (May 2026), which has none of the commands below. In the meantime, install from this repository:
+> `pip install "git+https://github.com/Lakshmi-Chakradhar-Vijayarao/credence-ai.git"`
+
+**Compatibility.** Live Claude Code integration has been tested on macOS only. Linux and Windows have not been established. The automated test suite also runs on Linux in CI.
 
 ```bash
 pip install credence-guard
@@ -105,6 +101,9 @@ Project knowledge (test receipts, resolution history) lives in `~/.credence/proj
 - **Test evidence covers pytest only.** Other runners are recorded but never treated as current evidence.
 - **The MCP recall is voluntary.** Hooks run automatically; whether the agent calls the recall tool depends on the agent. `credence doctor` reports it as unconfirmed for that reason.
 - **Claude Code only.** Other agents are not integrated.
+- **Completion claims are not intercepted automatically.** No hook runs when the agent says it is done. A claim such as "all tests pass" is checked against test evidence only when you run `credence verify --claims "…"`. `credence status` shows whether the stored test record still matches the source.
+- **Weakened tests are not detected.** If the agent loosens an assertion and the tests then pass, the new test record is valid. Credence checks that evidence matches the current source, not that the tests are good.
+- **Not a security boundary.** The hooks guard against an agent's mistakes, not against a determined process on your machine.
 
 Full list: [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). What each verdict means: [VERIFICATION_CONTRACT.md](VERIFICATION_CONTRACT.md).
 

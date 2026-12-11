@@ -6,6 +6,42 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.3.0] — unreleased
+
+This is the first PyPI release of the requirement-enforcement and test-evidence work, developed from November to December 2026. Version 1.2.6 was skipped: its git tag exists from May 2026 but was never published.
+
+### Added
+- `credence init`: installs the hooks (prompt observer, pre-action check, post-action check) and the MCP server entry. It shows a diff, writes backups and can be run twice safely. `credence remove` undoes it.
+- `credence doctor`: reports whether each hook has actually run, not just whether it is configured.
+- Saved requirements:
+  - `credence suggest`, `credence remember`, `credence approve`;
+  - numeric bounds and exact values in YAML/TOML/JSON, file presence and absence, and dependency presence and absence in lockfiles.
+  - Write, Edit and MultiEdit calls that contradict an approved requirement are blocked before they run.
+- Test evidence: `credence test` records a pytest result bound to a fingerprint of the source files. The result is marked stale when the source changes.
+- `credence verify --claims`: checks an agent's summary claims against repository evidence.
+- `credence status`, `credence recall`, `credence confirm`.
+
+### Changed
+- Confirmation requires the user's own words naming both the claim and the value, or `credence confirm`. Third-person statements such as "the vendor confirmed…" verify nothing. Evidence the agent submits is recorded as proposed.
+- A Bash command or notebook edit that names a protected file is blocked as UNEVALUABLE (a fail-closed stop). Values Credence cannot read are treated the same way.
+- Test results are verified only on a clean pass. Unbound artifacts and rechecks that cannot be evaluated are labelled as such.
+- The pre-action hook exits with code 1 when it fails to run, so `"onFailure": "block"` stops the call.
+- The Rust `credence-gate` is deprecated. It does not enforce approved rules.
+- Packaging:
+  - SPDX licence metadata;
+  - `requests` moved to dev-only dependencies;
+  - MCP tools tested across fastmcp 1–4 and over stdio;
+  - package and MCP registry descriptions reworded to match current behaviour.
+
+### Known limitations
+- Live Claude Code integration has been tested on macOS only. Linux and Windows have not been established.
+- Completion claims are not intercepted automatically.
+- Weakened tests are not detected.
+- Not a security boundary.
+- See KNOWN_LIMITATIONS.md.
+
+---
+
 ## [1.2.5] — 2026-05-06
 
 ### Changed

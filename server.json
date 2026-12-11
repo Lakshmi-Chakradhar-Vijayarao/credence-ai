@@ -2,13 +2,13 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Lakshmi-Chakradhar-Vijayarao/credence",
   "title": "Credence — Epistemic Guard",
-  "description": "Epistemic guard for AI coding: tracks uncertain values and blocks writes until verified.",
-  "version": "1.2.5",
+  "description": "Recalls unverified project statements and approved requirements for Claude Code agents.",
+  "version": "1.3.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "credence-guard",
-      "version": "1.2.5",
+      "version": "1.3.0",
       "installInstructions": "pip install credence-guard",
       "transport": {
         "type": "stdio"
