@@ -899,7 +899,8 @@ def run_test(repo_path: str, test_args: list[str], session_id: str = "") -> None
 
 
 def _interactive() -> bool:
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    from credence.integrity import stream_is_terminal
+    return stream_is_terminal(sys.stdin) and stream_is_terminal(sys.stdout)
 
 
 def _apply_test_receipts(results, claims, repo_path: str) -> None:

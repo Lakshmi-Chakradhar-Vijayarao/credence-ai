@@ -422,6 +422,29 @@ def _write_audit_log(
 # Interactive approve (CLI-only; never exposed via MCP)
 # ---------------------------------------------------------------------------
 
+def stream_is_terminal(stream) -> bool:
+    """True only for a real interactive terminal.
+
+    On Windows, isatty() is also True for the NUL device (a character device), so an
+    automated caller with stdin redirected from NUL would pass a plain isatty() check.
+    There, also require that the handle is a console (GetConsoleMode succeeds)."""
+    try:
+        if not stream.isatty():
+            return False
+    except Exception:
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        mode = ctypes.c_uint32()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except Exception:
+        return False
+
+
 def approve_current_state(repo_path: str) -> int:
     """
     Interactively approve the current on-disk requirements as the new reference.
@@ -439,7 +462,7 @@ def approve_current_state(repo_path: str) -> int:
     Calls sys.exit(1) on refusal, non-TTY, or I/O error.
     """
     # 1. TTY guard
-    if not sys.stdin.isatty():
+    if not stream_is_terminal(sys.stdin):
         print("  credence approve: requires interactive terminal (stdin is not a TTY).")
         print("  This prevents automated/agent invocation of the approval command.")
         sys.exit(1)
