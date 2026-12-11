@@ -32,6 +32,29 @@ jobs:
       - name: Smoke test CLI entry point
         run: credence demo
 
+  test-windows:
+    # Informational until Windows support is established: failures here are reported
+    # (as annotations) but do not fail the workflow.
+    name: Test (Windows, Python 3.12)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]" pytest-github-actions-annotate-failures
+
+      - name: Run test suite (no API key required)
+        run: pytest tests/ -v --tb=short
+
+      - name: Smoke test CLI entry point
+        run: credence demo
+
   lint:
     name: Lint & Import Check
     runs-on: ubuntu-latest
