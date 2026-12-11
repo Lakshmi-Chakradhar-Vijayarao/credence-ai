@@ -449,18 +449,21 @@ def run_verify(repo_path: str, claims_text: str | None = None, verbose: bool = F
             if r.evidence_path:
                 print(f"       evidence: {r.evidence_path}")
 
+    def _from_receipt(r) -> bool:
+        return str(r.evidence_path or "").startswith("credence test receipt")
+
     if stale:
-        print(f"  STALE ({len(stale)}) — evidence is from an older commit:")
+        print(f"  STALE ({len(stale)}) — evidence no longer matches the current source:")
         for r in stale:
             print(f"    ~  {r.claim_text}")
-            if verbose:
+            if verbose or _from_receipt(r):
                 print(f"       {r.evidence_detail}")
 
     if unverified:
-        print(f"  UNVERIFIED ({len(unverified)}) — no matching evidence found:")
+        print(f"  UNVERIFIED ({len(unverified)}) — not established by the available evidence:")
         for r in unverified:
             print(f"    ?  {r.claim_text}")
-            if verbose:
+            if verbose or _from_receipt(r):
                 print(f"       {r.evidence_detail}")
 
     if ext_unverifiable:

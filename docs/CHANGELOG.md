@@ -14,6 +14,10 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A claim with a count ("3 tests passed") is still checked against the count.
   - A failure in a partial run still contradicts the claim.
   - `credence test` prints `Scope: PARTIAL` when it records such a run.
+- `credence verify` output wording:
+  - the STALE header no longer says "from an older commit" (the cause is often an uncommitted edit);
+  - the UNVERIFIED header no longer says "no matching evidence found" when evidence exists but does not establish the claim;
+  - results based on a test receipt now show their one-line reason without `--verbose`.
 
 ### Known limitations
 - Narrowing is read from the recorded command only. Selection set through `addopts` in config, or through `PYTEST_ADDOPTS`, is not detected.
