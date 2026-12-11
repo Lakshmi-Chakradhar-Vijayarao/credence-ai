@@ -28,6 +28,7 @@ SECRET = "sk-" + "ant-api03-ABCdef1234567890ABCdef1234567890XYZ"  # fake; split 
 def _env(home: Path) -> dict:
     env = dict(os.environ)
     env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)   # Windows: Path.home() reads USERPROFILE
     env["CREDENCE_HOME"] = str(home / ".credence")
     env["PYTHONPATH"] = str(REPO_ROOT)
     for k in ("CREDENCE_DB_PATH", "CREDENCE_DB", "CREDENCE_REGISTRY_PATH", "CREDENCE_SESSION_ID",

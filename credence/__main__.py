@@ -1886,7 +1886,21 @@ def _dispatch(args: list[str]) -> None:
         sys.exit(1)
 
 
+def _utf8_output() -> None:
+    """Output uses box-drawing and other non-ASCII characters. On Windows, piped or
+    redirected output defaults to a legacy code page (e.g. cp1252) that cannot encode
+    them, and every command would fail with UnicodeEncodeError. Write UTF-8 instead."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> None:
+    _utf8_output()
     args = sys.argv[1:]
     if not args:
         print(_USAGE)

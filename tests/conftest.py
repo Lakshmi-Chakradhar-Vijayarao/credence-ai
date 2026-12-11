@@ -67,6 +67,7 @@ for _k, _v in (("GIT_AUTHOR_NAME", "Credence Test"), ("GIT_AUTHOR_EMAIL", "test@
 os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
 
 os.environ["HOME"] = _ISOLATED_ROOT
+os.environ["USERPROFILE"] = _ISOLATED_ROOT   # Windows: Path.home() reads USERPROFILE
 os.environ["CREDENCE_HOME"] = os.path.join(_ISOLATED_ROOT, ".credence")
 os.environ["CREDENCE_DB"] = os.path.join(_ISOLATED_ROOT, "epistemic_registry.db")
 os.environ["CREDENCE_TEST_ROOT"] = _ISOLATED_ROOT

@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def _env(home: Path) -> dict:
     env = dict(os.environ)
     env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)   # Windows: Path.home() reads USERPROFILE
     env["PYTHONPATH"] = str(REPO_ROOT)
     for k in ("CREDENCE_DB_PATH", "CREDENCE_DB", "CREDENCE_REGISTRY_PATH", "CREDENCE_SESSION_ID",
               "CREDENCE_HOME", "PYTEST_ADDOPTS"):
