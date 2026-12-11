@@ -24,7 +24,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev]" pytest-github-actions-annotate-failures
 
       - name: Run test suite (no API key required)
         run: pytest tests/ -v --tb=short
