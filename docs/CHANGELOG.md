@@ -6,7 +6,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [Unreleased]
+## [1.3.3] — 2026-12-11
 
 ### Fixed (Windows, found by the new Windows CI job)
 - Commands no longer fail with `UnicodeEncodeError` when their output is piped or redirected. The CLI now writes UTF-8.

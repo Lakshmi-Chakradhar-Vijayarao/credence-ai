@@ -48,7 +48,7 @@ def __dir__():
     return sorted(set(globals()) | set(_LAZY))
 
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 __all__ = [
     "CredenceRegistry",
     "CredenceMemory",
