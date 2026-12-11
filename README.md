@@ -27,9 +27,6 @@ It works with Claude Code today. Everything runs locally; nothing is sent anywhe
 
 Requires Python 3.11+, git, and Claude Code.
 
-> **Version note.** This README describes **1.3.0**. Until 1.3.0 is on PyPI, `pip install credence-guard` installs **1.2.5** (May 2026), which has none of the commands below. In the meantime, install from this repository:
-> `pip install "git+https://github.com/Lakshmi-Chakradhar-Vijayarao/credence-ai.git"`
-
 **Compatibility.** Live Claude Code integration has been tested on macOS only. Linux and Windows have not been established. The automated test suite also runs on Linux in CI.
 
 ```bash
