@@ -7,7 +7,6 @@ from __future__ import annotations
 from tests._mcp_compat import tool_fn
 import json
 import os
-import pty
 import select
 import sqlite3
 import subprocess
@@ -45,6 +44,7 @@ def _cli(args, cwd: Path, env: dict, stdin: str | None = None) -> subprocess.Com
 
 def _pty(args, cwd: Path, env: dict, answers: list[str]) -> tuple[int, str]:
     """Run the CLI attached to a pseudo-terminal, answering prompts in order."""
+    pty = pytest.importorskip("pty", reason="pseudo-terminal tests need POSIX")
     m, s = pty.openpty()
     p = subprocess.Popen([sys.executable, "-m", "credence", *args], cwd=str(cwd), env=env,
                          stdin=s, stdout=s, stderr=s, close_fds=True)

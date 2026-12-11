@@ -2671,6 +2671,10 @@ class StripeClient:
                   "constraint still in uncertain list after verify")
 
     finally:
+        try:
+            reg.close()   # Windows cannot delete an open database file
+        except Exception:
+            pass
         _os.unlink(_probe_db)
 
     # ── S32-D: annotation tier for temporal_scan source ──────────────────────
@@ -2720,6 +2724,10 @@ class StripeClient:
               f"hits={hits} row={_d1_row}")
 
     finally:
+        try:
+            reg2.close()   # Windows cannot delete an open database file
+        except Exception:
+            pass
         _os.unlink(_ann_db)
 
     # ── S32-E: empty code returns empty results ───────────────────────────────

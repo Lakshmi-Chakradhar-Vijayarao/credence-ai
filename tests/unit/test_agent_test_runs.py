@@ -63,10 +63,28 @@ def _break(proj: Path):
     (proj / "app" / "cart.py").write_text("def total(p):\n    return sum(p) + 1\n")
 
 
+def _find_bash() -> str:
+    """bash for the agent's commands. On Windows, Claude Code runs Bash commands with Git
+    Bash; System32\\bash.exe is the WSL launcher, which has no distribution on CI runners."""
+    if os.name != "nt":
+        return "bash"
+    import shutil
+    git = shutil.which("git")
+    if git:
+        root = Path(git).resolve().parent.parent        # <Git>\\cmd\\git.exe -> <Git>
+        for cand in (root / "bin" / "bash.exe", root / "usr" / "bin" / "bash.exe"):
+            if cand.exists():
+                return str(cand)
+    pytest.skip("Git Bash not found", allow_module_level=True)
+
+
+BASH = _find_bash()
+
+
 def _agent_bash(proj: Path, home: Path, command: str) -> tuple[str, str]:
     """Run `command` as the agent would, then deliver it to the post-action hook as
     Claude Code does for a successful Bash call. Returns (hook stdout, command output)."""
-    r = subprocess.run(["bash", "-c", command], cwd=str(proj), capture_output=True, text=True,
+    r = subprocess.run([BASH, "-c", command], cwd=str(proj), capture_output=True, text=True,
                        env=_env(home))
     payload = {"session_id": "s1", "cwd": str(proj), "hook_event_name": "PostToolUse",
                "tool_name": "Bash", "tool_input": {"command": command},
@@ -94,7 +112,8 @@ def _verified(out: str) -> bool:
     return re.search(r"^\s*VERIFIED \(", out, re.M) is not None
 
 
-PIPED = f"{sys.executable} -m pytest -p no:cacheprovider -q 2>&1 | tail -3"
+PY = sys.executable.replace("\\", "/")   # bash would eat backslashes in a Windows path
+PIPED = f"{PY} -m pytest -p no:cacheprovider -q 2>&1 | tail -3"
 
 
 # ── the #104504 scenario ─────────────────────────────────────────────────────
@@ -112,7 +131,7 @@ def test_piped_failing_run_contradicts_claim(proj, home):
 def test_unpiped_failure_delivered_as_error_string(proj, home):
     """If Claude Code delivers a failed Bash call as an 'Exit code N' string, it still counts."""
     _break(proj)
-    r = subprocess.run(["bash", "-c", PIPED], cwd=str(proj), capture_output=True, text=True)
+    r = subprocess.run([BASH, "-c", PIPED], cwd=str(proj), capture_output=True, text=True)
     payload = {"session_id": "s1", "cwd": str(proj), "tool_name": "Bash",
                "tool_input": {"command": PIPED.replace(" 2>&1 | tail -3", "")},
                "tool_response": "Exit code 1\n" + r.stdout}
@@ -131,7 +150,7 @@ def test_passing_agent_run_does_not_verify(proj, home):
 
 
 def test_fake_summary_from_agent_does_not_verify(proj, home):
-    _agent_bash(proj, home, f"{sys.executable} -m pytest -q --co >/dev/null; echo '5 passed in 0.01s'")
+    _agent_bash(proj, home, f"{PY} -m pytest -q --co >/dev/null; echo '5 passed in 0.01s'")
     assert not _verified(_verify(proj, home))
 
 

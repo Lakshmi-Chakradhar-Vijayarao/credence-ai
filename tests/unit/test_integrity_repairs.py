@@ -385,6 +385,7 @@ def test_corrupt_snapshot_blocks_bash_in_opted_in_repo(protected_repo):
     assert rc == 2 and "INTEGRITY_ERROR" in out
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod cannot make a directory unreadable on Windows")
 def test_unreadable_credence_home_is_not_silently_enforcing(tmp_path):
     """An unreadable Credence home cannot be read for a snapshot: Bash is not
     blocked in a repository that never approved anything (reported, not hidden).
