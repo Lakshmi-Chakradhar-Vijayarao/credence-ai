@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(ROOT))
-os.environ.setdefault("ANTHROPIC_API_KEY", "sk-test-mock-key-for-testing")
+os.environ.setdefault("ANTHROPIC_API_KEY", "sk-" + "test-mock-key-for-testing")
 
 import pytest
 from credence.context_manager import ContextManager, _UNCERTAINTY_MARKERS

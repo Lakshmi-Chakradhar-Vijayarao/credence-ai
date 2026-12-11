@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SECRET = "sk-ant-api03-ABCdef1234567890ABCdef1234567890XYZ"
+SECRET = "sk-" + "ant-api03-ABCdef1234567890ABCdef1234567890XYZ"  # fake; split so secret scanners do not match
 
 
 # ---------------------------------------------------------------------------
@@ -300,14 +300,14 @@ class TestRedaction:
         f"the key is {SECRET}",
         "password = hunter2-very-secret",
         "export API_KEY=abcd1234efgh5678",
-        "AKIAIOSFODNN7EXAMPLE was used",
-        "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        "AKIA" + "IOSFODNN7EXAMPLE was used",
+        "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
     ])
     def test_patterns_redacted(self, text):
         from credence.redact import redact
         out = redact(text)
         assert "[REDACTED]" in out
-        for frag in ("sk-ant-api03", "hunter2", "abcd1234efgh5678", "AKIAIOSFODNN7EXAMPLE", "ghp_ABCDEF"):
+        for frag in ("sk-ant-api03", "hunter2", "abcd1234efgh5678", "AKIA" + "IOSFODNN7EXAMPLE", "ghp_ABCDEF"):
             assert frag not in out
 
     @pytest.mark.parametrize("text", [

@@ -627,12 +627,12 @@ def run_forget(repo_path: str, req_id: str) -> None:
     match = next((r for r in reqs if r.get("id") == req_id or r.get("id", "").startswith(req_id)), None)
     if not match:
         print(f"  No requirement with id '{req_id}' found.")
-        print(f"  Use `credence list` to see current requirement IDs.")
+        print("  Use `credence list` to see current requirement IDs.")
         sys.exit(1)
     retire_requirement(repo_path, match["id"])
     print(f"  Retired: {match.get('text', match['id'])}")
     print(f"  ID: {match['id']}")
-    print(f"  Run `credence approve` to enforce this change.")
+    print("  Run `credence approve` to enforce this change.")
 
 
 def run_list(repo_path: str, verbose: bool = False) -> None:
@@ -674,7 +674,6 @@ def run_list(repo_path: str, verbose: bool = False) -> None:
     state = inspect_repo(repo_path)
     evidence = find_evidence(repo_path, state.changed_files)
     results = verify_requirements(reqs, evidence, state)
-    result_map = {r.claim_text: r for r in results}
 
     status_icons = {
         VerificationStatus.VERIFIED: "✓",
@@ -820,7 +819,8 @@ def run_test(repo_path: str, test_args: list[str], session_id: str = "") -> None
     Supports pytest only initially.
     """
     from credence.knowledge import run_test_command
-    import hashlib, time
+    import hashlib
+    import time
 
     if not test_args:
         print("Usage: credence test -- pytest [options]")
@@ -1716,7 +1716,8 @@ def _opt(args: list[str], name: str) -> str:
 
 
 def _session() -> str:
-    import hashlib, time as _time
+    import hashlib
+    import time as _time
     return hashlib.md5(os.getcwd().encode()).hexdigest()[:8] + "_" + str(int(_time.time()))
 
 

@@ -18,13 +18,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import Optional
 
-from .inspect import EvidenceSet, RepoState, TestArtifact, _resolve_config_key
+from .inspect import EvidenceSet, RepoState, _resolve_config_key
 
 
 # ---------------------------------------------------------------------------
@@ -723,7 +721,7 @@ def _verify_file_change_claim(claim: Claim, state: RepoState) -> VerificationRes
             claim_text=claim.text,
             claim_type=claim.claim_type,
             evidence_path=full_path,
-            evidence_detail=f"File exists but was not detected as changed in git diff.",
+            evidence_detail="File exists but was not detected as changed in git diff.",
             severity="low",
         )
 

@@ -70,7 +70,6 @@ def main() -> int:
 
 def _main(payload: dict, inactive: list) -> int:
 
-    tool_name  = payload.get("tool_name", payload.get("name", "unknown"))
     tool_input = payload.get("tool_input", payload.get("input", {}))
     file_path  = tool_input.get("file_path", "")
     repo_path  = payload.get("cwd", os.getcwd())
@@ -90,7 +89,7 @@ def _main(payload: dict, inactive: list) -> int:
         return 0
 
     try:
-        from credence.evaluator import evaluate_proposed_content, format_receipt
+        from credence.evaluator import evaluate_proposed_content
         receipts = evaluate_proposed_content(file_path, actual_text, repo_path)
     except Exception as exc:
         # Must not disrupt the agent, but must not fail silently either.

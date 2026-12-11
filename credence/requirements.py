@@ -32,7 +32,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -100,7 +99,7 @@ def save_requirement(repo_path: str, req: dict) -> str:
         if field not in req:
             raise ValueError(f"check_type '{check_type}' requires field '{field}'")
 
-    all_reqs = load_requirements(repo_path)
+    load_requirements(repo_path)  # kept: same validation side effects as before
     # Include retired ones for complete history
     p = _req_path(repo_path)
     all_data = []
@@ -195,7 +194,6 @@ def check_requirement(
     Dispatches to the appropriate check based on check_type.
     """
     check_type = req.get("check_type", "")
-    req_id = req.get("id", "?")
     text = req.get("text", "")
 
     if check_type == "numeric_max":
@@ -236,15 +234,18 @@ def _check_numeric(req: dict, evidence: EvidenceSet, mode: str) -> VerificationR
 
     if mode == "max":
         threshold = float(req.get("maximum", 0))
-        compare = lambda v: v <= threshold
+        def compare(v):
+            return v <= threshold
         compare_desc = f"<= {threshold}"
     elif mode == "min":
         threshold = float(req.get("minimum", 0))
-        compare = lambda v: v >= threshold
+        def compare(v):
+            return v >= threshold
         compare_desc = f">= {threshold}"
     else:  # exact
         threshold = float(req.get("value", 0))
-        compare = lambda v: abs(v - threshold) < 0.01
+        def compare(v):
+            return abs(v - threshold) < 0.01
         compare_desc = f"== {threshold}"
 
     matches, is_ambiguous = _resolve_config_key(evidence.config_files, target_key, target_file)

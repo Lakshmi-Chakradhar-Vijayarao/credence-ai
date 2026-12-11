@@ -13,7 +13,6 @@ Public API:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -535,7 +534,6 @@ def _parse_lockfile_diff(repo_path: str, lockfile_path: str, parent_sha: Optiona
                     removed.append(pkg)
     # package-lock.json style: look for version changes
     elif lockfile_path.endswith("package-lock.json"):
-        pkg_re = re.compile(r'"node_modules/([^"]+)"')
         ver_re = re.compile(r'"version":\s*"([^"]+)"')
         # Simple heuristic: count + and - version lines
         for line in diff.splitlines():

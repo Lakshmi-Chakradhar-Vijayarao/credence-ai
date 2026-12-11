@@ -132,13 +132,13 @@ class TestProjectScoping:
         a = _git_repo(tmp_path / "proj_a")
         db = tmp_path / "r.db"
         reg = CredenceRegistry(str(db))
-        reg.register("I think the key is sk-ABCDEFGHIJKLMNOPQRSTUV and password: hunter2x", "s",
+        reg.register("I think the key is " + "sk-" + "ABCDEFGHIJKLMNOPQRSTUV and password: hunter2x", "s",
                      constraint_type="vendor_claim", scope_id=resolve_scope_id(str(a)))
         reg.close()
         out = (_cli(["backlog", "--details"], a, _env(home, db)).stdout
                + _cli(["recall"], a, _env(home, db)).stdout)
         assert "[REDACTED]" in out
-        assert "sk-ABCDEFGHIJKLMNOPQRSTUV" not in out and "hunter2x" not in out
+        assert "sk-" + "ABCDEFGHIJKLMNOPQRSTUV" not in out and "hunter2x" not in out
 
     def test_mcp_memory_recall_is_scoped(self, tmp_path, monkeypatch, credence_home):
         from credence._resolve import resolve_scope_id

@@ -22,13 +22,12 @@ Authority model (extends Stage 1):
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -128,7 +127,7 @@ CREATE INDEX IF NOT EXISTS idx_resolution_target
 # Credential redaction (mirrors inspect.py patterns)
 # ---------------------------------------------------------------------------
 
-from credence.redact import redact as _redact_impl
+from credence.redact import redact as _redact_impl  # noqa: E402
 
 
 def _redact(value: Optional[str]) -> Optional[str]:
@@ -1036,7 +1035,8 @@ def run_test_command(
 
     test_args: everything after `credence test --`, e.g. ["pytest", "-q"]
     """
-    import subprocess, sys as _sys
+    import subprocess
+    import sys as _sys
 
     # Fingerprint before
     source_fp_before = _tree_fingerprint(repo_path)
