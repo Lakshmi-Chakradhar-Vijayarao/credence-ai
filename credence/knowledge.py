@@ -580,12 +580,12 @@ class KnowledgeStore:
     def list_test_receipts(self, status: Optional[str] = None) -> list[dict]:
         if status:
             rows = self._conn.execute(
-                "SELECT * FROM test_receipts WHERE project_id=? AND status=? ORDER BY created_at DESC",
+                "SELECT * FROM test_receipts WHERE project_id=? AND status=? ORDER BY created_at DESC, rowid DESC",
                 (self._project_id, status),
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT * FROM test_receipts WHERE project_id=? ORDER BY created_at DESC",
+                "SELECT * FROM test_receipts WHERE project_id=? ORDER BY created_at DESC, rowid DESC",
                 (self._project_id,),
             ).fetchall()
         return [dict(r) for r in rows]

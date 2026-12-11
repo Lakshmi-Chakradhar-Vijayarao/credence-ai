@@ -169,9 +169,25 @@ def test_agent_failure_newer_than_credence_pass_contradicts(proj, home):
     assert "CONTRADICTED (1)" in _verify(proj, home)
 
 
-def test_hook_is_silent_on_unparseable_output(proj, home):
-    hook_out, _ = _agent_bash(proj, home, f"{sys.executable} -m pytest -q 2>&1 | head -1")
-    assert hook_out.strip() == ""
+@pytest.mark.parametrize("stdout", [
+    "",
+    ".F                                                                       [100%]",
+    "F",
+    "=================================== FAILURES ===================================",
+    "/x/site-packages/pytest_asyncio/plugin.py:217: PytestDeprecationWarning: ...",
+])
+def test_hook_is_silent_on_unparseable_output(proj, home, stdout):
+    """Output cut before pytest's summary line (e.g. `pytest | head -1`) records nothing."""
+    payload = {"session_id": "s1", "cwd": str(proj), "hook_event_name": "PostToolUse",
+               "tool_name": "Bash",
+               "tool_input": {"command": f"{sys.executable} -m pytest -q 2>&1 | head -1"},
+               "tool_response": {"stdout": stdout, "stderr": "", "interrupted": False,
+                                 "isImage": False}}
+    h = subprocess.run([sys.executable, "-m", "credence.post_hook"], input=json.dumps(payload),
+                       cwd=str(proj), capture_output=True, text=True, env=_env(home), timeout=120)
+    assert h.returncode == 0, h.stderr
+    assert h.stdout.strip() == ""
+    assert "CONTRADICTED" not in _verify(proj, home)
 
 
 # ── unit ─────────────────────────────────────────────────────────────────────

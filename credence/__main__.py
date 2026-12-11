@@ -919,15 +919,16 @@ def _apply_test_receipts(results, claims, repo_path: str) -> None:
     except Exception:
         return
     from credence.knowledge import AGENT_RUN_PREFIX
-    agent_runs = [r for r in receipts if str(r.get("invocation") or "").startswith(AGENT_RUN_PREFIX)]
-    receipts = [r for r in receipts if r not in agent_runs]
     # The agent's own test run (observed by the post-action hook) can only count against a
     # pass claim: a failure it printed, on the current source and newer than the latest
     # `credence test` receipt, contradicts "all tests pass". It never verifies one.
-    newest_own = receipts[0].get("created_at") if receipts else ""
-    failing = [r for r in agent_runs if r.get("status") == "CURRENT"
-               and ((r.get("failed") or 0) or (r.get("errors") or 0))
-               and str(r.get("created_at") or "") >= str(newest_own or "")]
+    # `receipts` is newest first (ties within a second broken by insertion order), so
+    # "newer" means listed before the first `credence test` receipt.
+    is_agent = [str(r.get("invocation") or "").startswith(AGENT_RUN_PREFIX) for r in receipts]
+    first_own = is_agent.index(False) if False in is_agent else len(receipts)
+    failing = [r for r in receipts[:first_own] if r.get("status") == "CURRENT"
+               and ((r.get("failed") or 0) or (r.get("errors") or 0))]
+    receipts = [r for r, agent in zip(receipts, is_agent) if not agent]
     if failing:
         a = failing[0]
         cmd = str(a.get("invocation"))[len(AGENT_RUN_PREFIX):]
