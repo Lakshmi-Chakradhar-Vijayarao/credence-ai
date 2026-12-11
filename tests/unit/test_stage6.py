@@ -275,7 +275,8 @@ class TestKnowledgeUnavailable:
                            cwd=str(repo), env=env, capture_output=True, text=True, timeout=60)
         assert h.returncode == 2, h.stdout + h.stderr
 
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permissions")
+    @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                        reason="needs POSIX permissions as a non-root user")
     def test_inaccessible_store_is_reported(self, proj):
         repo, home, env = proj
         # A directory the owner can chmod is repaired to 0700 on open; a store file
