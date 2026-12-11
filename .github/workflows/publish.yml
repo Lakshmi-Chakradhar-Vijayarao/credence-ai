@@ -54,6 +54,9 @@ jobs:
     name: Publish to PyPI
     needs: [build, test-install]
     runs-on: ubuntu-latest
+    environment:
+      name: pypi               # records each release on the repository's Deployments page
+      url: https://pypi.org/project/credence-guard/
     permissions:
       id-token: write          # kept for future OIDC trusted publishing
     steps:
