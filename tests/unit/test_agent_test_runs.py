@@ -246,3 +246,20 @@ def test_init_leaves_shared_group_matcher_alone(tmp_path):
     changes, notes = plan_init(str(tmp_path))
     assert not [c for c in changes if c.path.endswith("settings.json")]
     assert any("shared with other hooks" in n for n in notes), notes
+
+
+def test_identical_receipts_in_the_same_second_are_both_kept(tmp_path, monkeypatch):
+    """Two identical runs recorded within one second must not collide on one id."""
+    import credence.integrity
+    from credence.knowledge import KnowledgeStore
+    monkeypatch.setattr(credence.integrity, "_CREDENCE_DIR", tmp_path / ".credence")
+    ks = KnowledgeStore("p")
+    kw = dict(session_id="s", invocation="pytest -q", repo_path=str(tmp_path),
+              head_sha_before=None, head_sha_after=None, dirty_before=False, dirty_after=False,
+              source_fp_before="a", source_fp_after="a", test_fp="t", config_fp=None,
+              exit_code=0, passed=1, failed=0, errors=0, skipped=0, total=1, parse_success=True,
+              artifact_digest=None, python_version=None, pytest_version=None, platform=None)
+    first = ks.save_test_receipt(**kw)
+    second = ks.save_test_receipt(**kw)
+    assert first != second
+    assert [r["receipt_id"] for r in ks.list_test_receipts()][:2] == [second, first]

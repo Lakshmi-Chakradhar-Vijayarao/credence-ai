@@ -15,6 +15,9 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - This covers `pytest | tail`, where the pipe makes the command exit 0 although tests failed. The hook also tells the agent at once that the summary shows failures.
   - A passing run the agent made itself is not recorded and never verifies a claim; only `credence test` can.
 
+### Fixed
+- Running the same `credence test` command twice within one second no longer drops the second receipt. Before, both runs got the same receipt id and the newer one was silently discarded, so `verify` could keep reporting the older (possibly STALE) result. Receipts recorded in the same second are now also listed in the order they were recorded.
+
 ### Upgrading
 - Run `credence init` again in each repository. It updates the post-action hook's matcher from `Write|Edit|MultiEdit` to `Write|Edit|MultiEdit|Bash`. If you put that hook in a group shared with your own hooks, `init` leaves it unchanged and tells you.
 

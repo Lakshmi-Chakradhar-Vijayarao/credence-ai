@@ -522,7 +522,9 @@ class KnowledgeStore:
         platform: Optional[str],
     ) -> str:
         ts = _now()
-        raw = f"{self._project_id}:{session_id}:{invocation}:{ts}"
+        # A random component keeps two identical runs within the same second from
+        # colliding on one id (INSERT OR IGNORE would silently drop the newer receipt).
+        raw = f"{self._project_id}:{session_id}:{invocation}:{ts}:{os.urandom(8).hex()}"
         receipt_id = "test-" + hashlib.sha256(raw.encode()).hexdigest()[:16]
         modified_during = int(source_fp_before != source_fp_after)
         # A run whose source changed mid-way, or whose counts could not be parsed,
