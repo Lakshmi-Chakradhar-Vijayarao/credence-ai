@@ -6,7 +6,22 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [1.3.0] — unreleased
+## [1.3.1] — 2026-12-11
+
+### Fixed
+- **A narrowed test run no longer verifies "all tests pass".** Before 1.3.1, a passing `credence test` run limited by `-k`, `-m`, `--lf`, `--sw`, `--deselect`, `--ignore`, a node id, or paths that leave test files out produced VERIFIED for "All tests pass.".
+  - Such a run is now reported as a partial run, and the claim is UNVERIFIED.
+  - A claim with a count ("3 tests passed") is still checked against the count.
+  - A failure in a partial run still contradicts the claim.
+  - `credence test` prints `Scope: PARTIAL` when it records such a run.
+
+### Known limitations
+- Narrowing is read from the recorded command only. Selection set through `addopts` in config, or through `PYTEST_ADDOPTS`, is not detected.
+- Commands that are not recognisably pytest (for example `make test`) are not judged.
+
+---
+
+## [1.3.0] — 2026-12-11
 
 This is the first PyPI release of the requirement-enforcement and test-evidence work, developed from November to December 2026. Version 1.2.6 was skipped: its git tag exists from May 2026 but was never published.
 

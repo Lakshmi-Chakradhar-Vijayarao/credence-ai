@@ -96,6 +96,7 @@ Project knowledge (test receipts, resolution history) lives in `~/.credence/proj
 - **The Rust `credence-gate` is deprecated.** It does not enforce approved rules; use the Python hook `credence init` installs.
 - **"Only you can confirm" is a local-machine boundary, not strong identity.** A process running as you can write the local database or drive a terminal. See [TRUST_BOUNDARY.md](TRUST_BOUNDARY.md).
 - **Test evidence covers pytest only.** Other runners are recorded but never treated as current evidence.
+- **A partial run does not count as the full suite.** A run narrowed with `-k`, `-m`, `--lf`, a node id or a subset of test paths cannot verify "all tests pass". This is detected from the command only, not from `addopts` or `PYTEST_ADDOPTS`.
 - **The MCP recall is voluntary.** Hooks run automatically; whether the agent calls the recall tool depends on the agent. `credence doctor` reports it as unconfirmed for that reason.
 - **Claude Code only.** Other agents are not integrated.
 - **Completion claims are not intercepted automatically.** No hook runs when the agent says it is done. A claim such as "all tests pass" is checked against test evidence only when you run `credence verify --claims "…"`. `credence status` shows whether the stored test record still matches the source.

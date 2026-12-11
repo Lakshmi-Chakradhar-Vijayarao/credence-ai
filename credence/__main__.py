@@ -868,6 +868,10 @@ def run_test(repo_path: str, test_args: list[str], session_id: str = "") -> None
     outcome, reason = receipt_outcome(result.exit_code, result.parse_success, result.passed,
                                       result.failed, result.errors)
     print(f"  Outcome:       {outcome} — {reason}")
+    from credence.knowledge import narrowed_run_reason
+    _partial = narrowed_run_reason(result.invocation or "", repo_path)
+    if _partial:
+        print(f"  Scope:         PARTIAL — {_partial}; this receipt cannot support \"all tests pass\"")
     if outcome != "passed":
         cause = failure_cause(outcome, result.stdout + result.stderr)
         print("  Cause:         undetermined — this run does not establish the cause "
@@ -905,7 +909,7 @@ def _apply_test_receipts(results, claims, repo_path: str) -> None:
     if not tp:
         return
     try:
-        from credence.knowledge import KnowledgeStore, receipt_outcome
+        from credence.knowledge import KnowledgeStore, receipt_outcome, narrowed_run_reason
         ks = KnowledgeStore.for_repo(repo_path)
         ks.refresh_test_staleness(repo_path)
         receipts = [r for r in ks.list_test_receipts() if r.get("status") != "SUPERSEDED"]
@@ -944,6 +948,14 @@ def _apply_test_receipts(results, claims, repo_path: str) -> None:
             res.evidence_detail = (f"Claim says {claim.value} tests passed; latest receipt for the current "
                                    f"source records {rec.get('passed')} passed.")
             res.severity = "high"
+        elif not claim.value and narrowed_run_reason(rec.get("invocation") or "", repo_path):
+            # A passing partial run supports "N tests passed" but not "all tests pass".
+            res.status = VerificationStatus.UNVERIFIED
+            res.evidence_detail = (f"Latest test receipt is a partial run: "
+                                   f"{narrowed_run_reason(rec.get('invocation') or '', repo_path)} "
+                                   f"({rec.get('passed')} passed). It does not establish that all tests pass. "
+                                   f"Run the full suite with `credence test -- <command>`.")
+            res.severity = "medium"
         else:
             res.status = VerificationStatus.VERIFIED
             res.evidence_detail = (f"Latest test receipt matches the current source: {rec.get('passed')} passed, "

@@ -937,6 +937,98 @@ def _parse_pytest_output(stdout: str) -> dict:
     return dict(_UNPARSED)
 
 
+# pytest options that select a subset of the suite. A passing run with any of these
+# does not establish that *all* tests pass.
+_NARROWING_FLAGS = {
+    "-k": "a -k keyword filter", "-m": "a -m marker filter",
+    "--lf": "--lf (last-failed only)", "--last-failed": "--last-failed",
+    "--sw": "--sw (stepwise)", "--stepwise": "--stepwise",
+    "--sw-skip": "--sw-skip", "--stepwise-skip": "--stepwise-skip",
+    "--deselect": "--deselect", "--ignore": "--ignore", "--ignore-glob": "--ignore-glob",
+    "--co": "--co (collect only)", "--collect-only": "--collect-only",
+}
+# pytest options that take a separate value, so the value is not mistaken for a test path.
+_VALUE_OPTIONS = {
+    "-k", "-m", "-p", "-c", "-o", "-W", "-n", "-r", "--tb", "--maxfail", "--rootdir",
+    "--confcutdir", "--junitxml", "--junit-xml", "--basetemp", "--durations", "--cov",
+    "--cov-report", "--cov-config", "--deselect", "--ignore", "--ignore-glob", "--log-level",
+    "--capture", "--import-mode", "--color", "--override-ini", "--timeout", "--dist",
+    "--numprocesses", "--pyargs", "--log-file", "--log-cli-level", "--html", "--json-report-file",
+}
+
+
+def _is_test_file(path: str) -> bool:
+    name = os.path.basename(path)
+    return path.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def narrowed_run_reason(invocation: str, repo_path: str) -> Optional[str]:
+    """
+    Return a reason when a pytest invocation ran only part of the suite, else None.
+
+    Narrowing is detected from the recorded command: selection flags (-k, -m, --lf,
+    --deselect, ...) or test paths / node ids that do not cover every test file in the
+    repository. Only narrowing that is visible in the command is detected; filters
+    set through config (addopts) or PYTEST_ADDOPTS are not.
+    """
+    import shlex
+    try:
+        tokens = shlex.split(invocation or "")
+    except ValueError:
+        tokens = (invocation or "").split()
+    start = None
+    for i, tok in enumerate(tokens):
+        base = os.path.basename(tok)
+        if base in ("pytest", "py.test") or base.startswith("pytest") and base[6:7] in ("", "-", "."):
+            start = i + 1
+            break
+    if start is None:
+        return None  # not a recognisable pytest command: scope cannot be judged from it
+    args = tokens[start:]
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            positional.extend(args[i + 1:])
+            break
+        if a.startswith("-"):
+            name = a.split("=", 1)[0]
+            if name in _NARROWING_FLAGS:
+                return f"the run used {_NARROWING_FLAGS[name]}"
+            for short in ("-k", "-m"):
+                if a.startswith(short) and len(a) > 2 and not a.startswith("--"):
+                    return f"the run used {_NARROWING_FLAGS[short]}"
+            if name in _VALUE_OPTIONS and "=" not in a and len(a) == len(name):
+                i += 2
+                continue
+            i += 1
+            continue
+        positional.append(a)
+        i += 1
+    if not positional:
+        return None
+    if any("::" in p for p in positional):
+        return "the run selected individual tests (node ids)"
+    root = os.path.realpath(repo_path)
+    targets = [os.path.realpath(os.path.join(repo_path, p)) for p in positional]
+    if any(t == root for t in targets):
+        return None
+    all_tests = [f for f in (_source_files(repo_path) or []) if _is_test_file(f)]
+    if not all_tests:
+        return None  # no test files to compare against: scope cannot be judged
+    uncovered = [
+        f for f in all_tests
+        if not any(os.path.realpath(os.path.join(repo_path, f)) == t
+                   or os.path.realpath(os.path.join(repo_path, f)).startswith(t + os.sep)
+                   for t in targets)
+    ]
+    if uncovered:
+        return (f"the run was limited to {', '.join(positional)}; "
+                f"{len(uncovered)} test file(s) elsewhere were not run")
+    return None
+
+
 def receipt_outcome(exit_code: Optional[int], parse_success: bool, passed: Optional[int],
                     failed: Optional[int], errors: Optional[int]) -> tuple[str, str]:
     """
