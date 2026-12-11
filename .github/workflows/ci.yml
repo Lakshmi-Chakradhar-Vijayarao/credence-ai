@@ -33,11 +33,8 @@ jobs:
         run: credence demo
 
   test-windows:
-    # Informational until Windows support is established: failures here are reported
-    # (as annotations) but do not fail the workflow.
     name: Test (Windows, Python 3.12)
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -50,10 +47,9 @@ jobs:
         run: pip install -e ".[dev]" pytest-github-actions-annotate-failures
 
       - name: Run test suite (no API key required)
-        continue-on-error: true
         env:
           PYTHONUTF8: "1"   # tests decode subprocess output as UTF-8 (the demo step below keeps Windows defaults)
-        run: pytest tests/ -v --tb=short --continue-on-collection-errors
+        run: pytest tests/ -v --tb=short
 
       - name: Smoke test CLI entry point
         run: credence demo

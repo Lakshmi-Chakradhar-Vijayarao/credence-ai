@@ -27,7 +27,7 @@ It works with Claude Code today. Everything runs locally; nothing is sent anywhe
 
 Requires Python 3.11+, git, and Claude Code.
 
-**Compatibility.** Live Claude Code integration has been tested on macOS only. The automated test suite runs in CI on Linux and on Windows. On Windows, a few tests that need Unix features (bash, `pty`, Unix file permissions) do not run, so the agent-run check for piped pytest commands is not yet tested there.
+**Compatibility.** Live Claude Code integration has been tested on macOS only. The automated test suite runs in CI on Linux and on Windows (Windows: Git Bash for the agent's Bash commands; a few tests that need a pseudo-terminal or Unix file permissions are skipped).
 
 ```bash
 pip install credence-guard
