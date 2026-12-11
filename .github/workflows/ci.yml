@@ -51,6 +51,8 @@ jobs:
 
       - name: Run test suite (no API key required)
         continue-on-error: true
+        env:
+          PYTHONUTF8: "1"   # tests decode subprocess output as UTF-8 (the demo step below keeps Windows defaults)
         run: pytest tests/ -v --tb=short --continue-on-collection-errors
 
       - name: Smoke test CLI entry point
