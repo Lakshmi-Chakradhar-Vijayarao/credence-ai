@@ -6,6 +6,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.3.4] — unreleased
+
+### Added
+- **`credence approve --tests`**: locks the test files (`test_*.py`, `*_test.py`), every `conftest.py` and the pytest section of pytest.ini / pyproject.toml / setup.cfg / tox.ini, in the approved snapshot outside the repository. Interactive terminal only. While a lock exists, any change to a locked file (a weakened assertion or an added skip included), a removed file, or an added conftest.py / pytest configuration leaves "all tests pass" UNVERIFIED until you approve again. New test files are allowed.
+- **`credence doctor`** reports the test lock, and whether Claude Code's own enforcement for Credence's state is configured (permission deny rule; Bash sandbox `denyWrite`), with the settings to add.
+- **Self-guard (warn-first)**: the pre-action hook tells the agent when a tool call would write `.credence/` or the Credence home (Write/Edit by path; Bash by a pattern check on redirects, tee, `sed -i`, rm/mv including parent directories, cp destination, truncate, `git clean -x`) and logs `selfguard_would_block`. `CREDENCE_SELFGUARD=block` denies such calls; `off` disables the check.
+
+### Changed
+- "All tests pass" no longer verifies when the run used `PYTEST_ADDOPTS` (now recorded in the receipt), `-c` / `--config-file`, or `-o` / `--override-ini` on a collection setting; or, without a test lock, when test files were removed or renamed out of collection, or pytest configuration (including any conftest.py) changed, since the commit the run started from.
+
+### Fixed
+- The self-guard splits Windows paths correctly and compares paths case-insensitively on Windows.
+
 ## [1.3.3] — 2026-12-11
 
 ### Fixed (Windows, found by the new Windows CI job)

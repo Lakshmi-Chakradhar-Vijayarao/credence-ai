@@ -76,8 +76,9 @@ Project knowledge (test receipts, resolution history) lives in `~/.credence/proj
 | Command | What it tells you |
 |---|---|
 | `credence status` | what needs your attention: violations, unverified statements, evidence awaiting your confirmation, stale test results |
-| `credence doctor` | whether each hook has actually run recently, not just whether it is configured |
+| `credence doctor` | whether each hook has actually run recently, not just whether it is configured; whether a test lock exists; and the Claude Code deny rule / sandbox settings that enforce Credence's state at the OS level |
 | `credence test -- <pytest command>` | runs your tests and records a receipt bound to the current source |
+| `credence approve --tests` | locks the test files, conftest.py and pytest settings you approve; while locked, any change to them stops "all tests pass" verifying until you approve again (interactive only) |
 | `credence verify --claims "<agent summary>"` | checks an agent's claims against repository evidence |
 | `credence recall` | what a new agent session will be told about this project |
 | `credence confirm <id>` | confirm evidence the agent proposed (interactive only) |
@@ -97,12 +98,13 @@ Project knowledge (test receipts, resolution history) lives in `~/.credence/proj
 - **"Only you can confirm" is a local-machine boundary, not strong identity.** A process running as you can write the local database or drive a terminal. See [TRUST_BOUNDARY.md](TRUST_BOUNDARY.md).
 - **Test evidence covers pytest only.** Other runners are recorded but never treated as current evidence.
 - **The agent's own test runs only count against a claim.** Since 1.3.2, when the agent runs pytest through Bash, for example `pytest | tail`, a failure in the printed summary makes "all tests pass" contradicted. A pass the agent ran itself never verifies the claim; run `credence test` for that. Output cut before the summary line cannot be read.
-- **A partial run does not count as the full suite.** A run narrowed with `-k`, `-m`, `--lf`, a node id or a subset of test paths cannot verify "all tests pass". This is detected from the command only, not from `addopts` or `PYTEST_ADDOPTS`.
+- **A partial run does not count as the full suite.** A run narrowed with `-k`, `-m`, `--lf`, a node id, a subset of test paths, `-c`, `-o` overrides of collection settings or `PYTEST_ADDOPTS` cannot verify "all tests pass". Without a test lock, neither can a run after test files were removed or pytest configuration (including any `conftest.py`) changed since the commit the run started from; once the change is committed, it is the new baseline.
 - **The MCP recall is voluntary.** Hooks run automatically; whether the agent calls the recall tool depends on the agent. `credence doctor` reports it as unconfirmed for that reason.
 - **Claude Code only.** Other agents are not integrated.
 - **Completion claims are not intercepted automatically.** No hook runs when the agent says it is done. A claim such as "all tests pass" is checked against test evidence only when you run `credence verify --claims "…"`. `credence status` shows whether the stored test record still matches the source.
-- **Weakened tests are not detected.** If the agent loosens an assertion and the tests then pass, the new test record is valid. Credence checks that evidence matches the current source, not that the tests are good.
-- **Not a security boundary.** The hooks guard against an agent's mistakes, not against a determined process on your machine.
+- **Weakened tests are caught only with a test lock.** Without `credence approve --tests`, a loosened assertion or an added skip followed by a passing run gives a valid record. With a lock, any change to a locked file is reported, but Credence does not judge whether a change is good: you review it and approve again.
+- **Credence's own state is guarded by a pattern check, warn-first.** Since 1.3.4 the pre-action hook warns the agent when a tool call would write `.credence/` or `~/.credence` (`CREDENCE_SELFGUARD=block` denies it, `off` disables it). A script or interpreter one-liner can still write there. For OS-level enforcement use Claude Code's permission deny rules and Bash sandbox; `credence doctor` prints the settings. `.claude/` is protected by Claude Code itself.
+- **Not a security boundary.** The hooks guard against an agent's mistakes, not against a determined process on your machine. For a tamper-proof "all tests pass", run the suite in CI on a protected branch; Credence's local verdict is the early warning.
 
 Full list: [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). What each verdict means: [VERIFICATION_CONTRACT.md](VERIFICATION_CONTRACT.md).
 

@@ -1,23 +1,24 @@
 """
 credence/selfguard.py
 =====================
-Blocks agent tool calls that would change Credence's own state or the hooks that run it:
+Flags agent tool calls that would change Credence's own state:
 
   - <repo>/.credence/            (requirements, local state)
-  - the Credence home            (CREDENCE_HOME, else ~/.credence: approved snapshot, knowledge, events)
-  - .claude/settings.json and .claude/settings.local.json, in the project and in the
-    user's home: the files that register Credence's hooks
+  - the Credence home            (CREDENCE_HOME, else ~/.credence: approved snapshots, knowledge, events)
+
+Claude Code itself protects .claude/ (writes there prompt the user in normal permission
+modes), so the hooks settings are left to the harness rather than blocked here.
 
 Write / Edit / MultiEdit / NotebookEdit are judged by their target path. Bash is judged by
 a pattern check on the command text: redirections (> >>), tee, sed -i, rm, mv, cp (its
-destination only), truncate, ln, chmod, and PowerShell's Set-Content family. It is not a
-sandbox: a script, an interpreter one-liner or an unusual tool can still write these paths.
-Heredoc bodies and quoted text containing spaces are ignored (they are data, not commands);
-reads (cat, grep, cp *from* a protected path) are allowed.
+destination only), truncate, git clean -x, and PowerShell's Set-Content family; deleting a
+directory that contains the state counts too. It is not a sandbox: a script, an interpreter
+one-liner or an unusual tool can still write these paths. For OS-level enforcement use
+Claude Code's permission deny rules and Bash sandbox (`credence doctor` shows the snippet).
 
-The user can turn the guard off by starting Claude Code with CREDENCE_ALLOW_STATE_WRITES=1.
-Credence's own CLI (`credence remember`, `credence approve`, ...) writes its state itself
-and is unaffected.
+Mode (CREDENCE_SELFGUARD): "warn" (default) tells the agent and logs a would-be block;
+"block" denies the call; "off" disables the check. CREDENCE_ALLOW_STATE_WRITES=1 is the
+same as "off".
 """
 from __future__ import annotations
 
@@ -26,8 +27,6 @@ import re
 import shlex
 from pathlib import Path
 from typing import Optional
-
-_SETTINGS_NAMES = ("settings.json", "settings.local.json")
 
 _SEPARATORS = re.compile(r"&&|\|\||[;|\n&]")
 _REDIRECT = re.compile(r"(?:^|[^<>&0-9])(?:[0-9]?>>?|&>>?)\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
@@ -119,33 +118,36 @@ def _within(p: Path, root: Path) -> bool:
 
 
 def protected_reason(path: str, cwd: str, repo_path: str, deletes: bool = False) -> Optional[str]:
-    """What the path is, if it is Credence state or a hooks settings file; else None.
-    With ``deletes`` (rm, mv, ...), a directory that *contains* protected state counts too:
-    `rm -rf .claude` removes the hooks settings, `rm -rf ~` removes everything."""
+    """What the path is, if it is Credence state; else None.
+    With ``deletes`` (rm, mv, ...), a directory that *contains* protected state counts too
+    (`rm -rf ~` removes the Credence home)."""
     from credence._resolve import credence_home
     p = _resolve(path, cwd)
     home = Path(os.path.normpath(os.path.expanduser(str(credence_home()))))
     if deletes:
         repo = Path(os.path.normpath(repo_path))
         for protected, what in ((home, f"a directory containing Credence's per-user state ({home})"),
-                                (repo / ".credence", "a directory containing Credence's project state"),
-                                (repo / ".claude" / "settings.json", "a directory containing the hooks settings"),
-                                (Path(os.path.expanduser("~")) / ".claude" / "settings.json",
-                                 "a directory containing the hooks settings")):
+                                (repo / ".credence", "a directory containing Credence's project state")):
             if not _within(p, protected) and _within(protected, p):
                 return what
     if _within(p, home):
         return f"Credence's per-user state ({home})"
     if _within(p, Path(os.path.normpath(repo_path)) / ".credence"):
         return "Credence's project state (.credence/)"
-    if p.name in _SETTINGS_NAMES and p.parent.name == ".claude":
-        return f"the Claude Code settings that register Credence's hooks ({p})"
     return None
 
 
-def check_tool_call(tool_name: str, tool_input: dict, cwd: str, repo_path: str) -> Optional[str]:
-    """Block reason for a tool call that would change protected state, else None."""
+def mode() -> str:
+    """warn (default), block or off."""
     if os.environ.get("CREDENCE_ALLOW_STATE_WRITES") == "1":
+        return "off"
+    m = os.environ.get("CREDENCE_SELFGUARD", "warn").strip().lower()
+    return m if m in ("warn", "block", "off") else "warn"
+
+
+def check_tool_call(tool_name: str, tool_input: dict, cwd: str, repo_path: str) -> Optional[str]:
+    """Reason a tool call would change Credence's state, else None (also None when off)."""
+    if mode() == "off":
         return None
     if not isinstance(tool_input, dict):
         return None

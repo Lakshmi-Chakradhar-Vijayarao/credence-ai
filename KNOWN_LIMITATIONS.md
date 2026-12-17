@@ -54,32 +54,42 @@ enhancement.
 (pytest XML or similar) exists and was written after the most recent commit. If tests have
 not been run, the result is `UNVERIFIED`, not `VERIFIED`.
 
-### L7: Weakened tests not detected (B14)
+### L7: Weakened tests are caught only with a test lock
 
-Credence does not detect weakened assertions inside a test file that still exists. It does
-not analyze assertion counts before and after.
+Without a lock, Credence does not analyze test contents: a loosened assertion or an added skip
+followed by a passing run gives a valid receipt. It does refuse "all tests pass" when, compared
+with the commit the run started from, test files are missing or renamed out of pytest's default
+collection, or pytest configuration changed (pytest section of pytest.ini / pyproject.toml /
+setup.cfg / tox.ini, or any conftest.py), or the run used `PYTEST_ADDOPTS`, `-c` / `--config-file`,
+or `-o` overrides of collection settings. Limit: a change committed before the run is the new
+baseline and is not seen.
 
-Partly covered (unreleased): a passing full-suite receipt does not verify "all tests pass" when,
-compared with the commit the run started from,
-- test files are missing, or were renamed to a name pytest does not collect by default
-  (`test_pay.py` → `pay_disabled.py`);
-- pytest configuration changed: the pytest section of pytest.ini / pyproject.toml / setup.cfg /
-  tox.ini, or any conftest.py added, removed or changed;
-- or `PYTEST_ADDOPTS` was set for the run, the command used `-c` / `--config-file`, or it
-  overrode a collection setting with `-o` / `--override-ini` (addopts, testpaths, python_files, ...).
+With `credence approve --tests` (1.3.4), the user-approved lock is the baseline instead of the
+commit: any change to a locked test file, conftest.py or pytest section, and any added conftest.py
+or pytest configuration, leaves "all tests pass" UNVERIFIED until the user approves again. Credence
+reports *that* a locked file changed; it does not judge whether the change is acceptable. New test
+files are allowed.
 
-Limit: the baseline is the run's starting commit, so a deletion or configuration change that was
-committed before the run is not seen.
+### L7a: Self-protection is a pattern check, warn-first (1.3.4)
 
-### L7a: Self-protection is a pattern check (unreleased)
+The PreToolUse hook flags agent writes to `.credence/` and the Credence home. Write/Edit are judged
+by target path; Bash by command text (redirection, tee, `sed -i`, rm, mv, cp destination, truncate,
+`git clean -x`, deleting a directory that contains the state). Default mode warns the agent and logs
+`selfguard_would_block`; `CREDENCE_SELFGUARD=block` denies; `off` (or
+`CREDENCE_ALLOW_STATE_WRITES=1`) disables. `.claude/` is left to Claude Code, which protects it.
+OS-level enforcement: Claude Code permission deny rules and the Bash sandbox (`credence doctor`).
 
-The PreToolUse hook blocks agent writes to `.credence/`, the Credence home and
-`.claude/settings*.json`. Write/Edit are judged by target path. Bash is judged by command text:
-redirection, tee, `sed -i`, rm, mv, cp destination, truncate and similar. Deleting a directory
-that contains protected state (`rm -rf .claude`, `rm -rf ~`, `git clean -x`) is blocked too. A `cd`
-earlier in the same command is not followed. A script, an
-interpreter one-liner or an unusual tool can still write these paths. The user can disable the
-guard with `CREDENCE_ALLOW_STATE_WRITES=1`.
+### Non-goals (closed, not planned)
+
+Credence's threat model is accidental or casual agent shortcuts inside one project
+(TRUST_BOUNDARY.md). The following matter only against a deliberately adversarial process and are
+not planned; use the Claude Code sandbox, managed settings or CI for that:
+- following `cd` earlier in a command, or paths built from variables at run time;
+- writes by scripts, interpreter one-liners (`python -c`) or unusual tools;
+- semantic analysis of whether a test change weakens the test;
+- pytest settings written as dotted keys under a plain `[tool]` table.
+
+New checks are added only for failures observed in real use.
 
 ---
 

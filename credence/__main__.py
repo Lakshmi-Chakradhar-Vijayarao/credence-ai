@@ -1609,6 +1609,40 @@ def _delete_knowledge(root: str) -> None:
     print("  Project knowledge deleted.")
 
 
+def _harness_protection(root: str) -> list[tuple[str, bool, str]]:
+    import json
+    """Claude Code's own enforcement for Credence's state: permission deny rules (file tools)
+    and the Bash sandbox's denyWrite (OS-level, macOS/Linux/WSL2). Read-only check of the
+    project and user settings files; returns (label, configured, how-to-fix)."""
+    deny, deny_write = [], []
+    for path in (os.path.join(root, ".claude", "settings.json"),
+                 os.path.join(root, ".claude", "settings.local.json"),
+                 os.path.join(os.path.expanduser("~"), ".claude", "settings.json")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
+        deny += [str(x) for x in perms.get("deny", []) if isinstance(x, str)]
+        sb = data.get("sandbox") if isinstance(data.get("sandbox"), dict) else {}
+        fs = sb.get("filesystem") if isinstance(sb.get("filesystem"), dict) else {}
+        deny_write += [str(x) for x in fs.get("denyWrite", []) if isinstance(x, str)]
+    has_deny = any(r.startswith("Edit(") and ".credence" in r for r in deny)
+    has_sandbox = any(".credence" in r for r in deny_write)
+    return [
+        ("Harness deny rule for .credence", has_deny,
+         'Claude Code permission rule (file tools): add to .claude/settings.json\n'
+         '      "permissions": {"deny": ["Edit(.credence/**)", "Edit(~/.credence/**)"]}'),
+        ("Sandbox denyWrite for .credence", has_sandbox,
+         'Claude Code Bash sandbox (OS-enforced; macOS/Linux/WSL2): add to .claude/settings.json\n'
+         '      "sandbox": {"filesystem": {"denyWrite": ["./.credence", "~/.credence"]}}\n'
+         '      and enable the sandbox with /sandbox. See code.claude.com/docs/en/sandboxing'),
+    ]
+
+
 def run_doctor(repo_path: str) -> None:
     """credence doctor — installed / configured / observed / degraded, with fixes."""
     import credence as _c
@@ -1682,6 +1716,21 @@ def run_doctor(repo_path: str) -> None:
             "      credence status   (a new, empty store is created; the old file is kept for inspection)"
             if e.kind != "inaccessible" else
             f"Project knowledge store is not accessible: check permissions on {pdir} (owner read/write).")
+    try:
+        from credence.testlock import load_lock, locked_tests_reason
+        lock = load_lock(root)
+        if lock is None:
+            line("--", "Test lock", "none — `credence approve --tests` locks the suite you approve")
+        else:
+            why = locked_tests_reason(root)
+            line("!!" if why else "ok", "Test lock",
+                 why[:90] if why else f"{len(lock.get('files', {}))} entries, intact")
+    except Exception as e:   # informational only
+        line("??", "Test lock", f"could not be read ({type(e).__name__})")
+    for label, ok, snippet in _harness_protection(root):
+        line("ok" if ok else "--", label, "configured" if ok else "not configured (optional, recommended)")
+        if not ok:
+            fixes.append(snippet)
     reg = os.path.join(root, ob.REGISTRY_FILE)
     line("ok" if os.path.exists(reg) else "--", "Local registry", reg if os.path.exists(reg) else "not created yet (credence init creates it)")
     _hr()
@@ -1842,7 +1891,11 @@ def _dispatch(args: list[str]) -> None:
     elif cmd == "list":
         run_list(_root(pos[0] if pos else None), verbose=verbose)
     elif cmd == "approve":
-        run_approve(_root(pos[0] if pos else None))
+        if "--tests" in rest:
+            from credence.testlock import approve_tests
+            approve_tests(_root(pos[0] if pos else None))
+        else:
+            run_approve(_root(pos[0] if pos else None))
     elif cmd == "remember":
         if help_flag or not rest:
             print(_REMEMBER_HELP)

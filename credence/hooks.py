@@ -169,7 +169,14 @@ def _fail(reason: str) -> None:
     _FAILED.append(reason[:200])
 
 
+# Advisory notes added to whatever this hook prints (self-guard in warn mode).
+_NOTES: list[str] = []
+
+
 def _print_json(out: dict) -> None:
+    if _NOTES:
+        hso = out.setdefault("hookSpecificOutput", {"hookEventName": "PreToolUse"})
+        hso["additionalContext"] = (" ".join(_NOTES) + " " + hso.get("additionalContext", "")).strip()
     if _INACTIVE:
         out["systemMessage"] = "Credence enforcement inactive: " + "; ".join(_INACTIVE)[:300]
     print(json.dumps(out))
@@ -283,7 +290,7 @@ def main() -> int:
               "checked. Reason: " + "; ".join(_FAILED)
               + ". Run `credence doctor`. With \"onFailure\": \"block\" the call is blocked; "
               "otherwise it proceeds unchecked.", file=sys.stderr)
-    elif _INACTIVE and not _EMITTED[0]:
+    elif (_INACTIVE or _NOTES) and not _EMITTED[0]:
         _print_json({})
     try:
         from credence import heartbeat
@@ -312,29 +319,35 @@ def _main(payload: dict) -> int:
     cwd        = payload.get("cwd")
     repo_path  = project_root(cwd if isinstance(cwd, str) and cwd else os.getcwd())
 
-    # --- Self-protection: Credence's own state and the hooks settings --------
-    # Pattern check, not a sandbox (see credence/selfguard.py). An error inside the
-    # guard skips only the guard, so a guard bug cannot block every tool call.
+    # --- Self-protection: Credence's own state ---------------------------------
+    # Pattern check, not a sandbox (see credence/selfguard.py). Warn-first: the default
+    # mode tells the agent and logs a would-be block; CREDENCE_SELFGUARD=block denies.
+    # An error inside the guard skips only the guard, so it cannot block every tool call.
     try:
-        from credence.selfguard import check_tool_call
+        from credence import selfguard
         guard_cwd = cwd if isinstance(cwd, str) and cwd else os.getcwd()
-        self_block = check_tool_call(tool_name, tool_input, guard_cwd, repo_path)
+        self_hit = selfguard.check_tool_call(tool_name, tool_input, guard_cwd, repo_path)
+        guard_mode = selfguard.mode()
     except Exception as exc:
-        self_block = None
+        self_hit, guard_mode = None, "off"
         _log_event({"event": "selfguard_error", "tool_name": tool_name,
                     "session_id": session_id, "error": f"{type(exc).__name__}: {exc}"[:200]})
-    if self_block:
-        reason = (f"credence: BLOCKED {tool_name}: {self_block}\n"
-                  "Credence's state and the hooks that run it are changed only by the user "
-                  "(or by the `credence` CLI). Ask the user to make this change. They can "
-                  "disable this guard by starting Claude Code with CREDENCE_ALLOW_STATE_WRITES=1.")
+    if self_hit and guard_mode == "block":
+        reason = (f"credence: BLOCKED {tool_name}: {self_hit}\n"
+                  "Credence's state is changed only by the user or by the `credence` CLI. "
+                  "Ask the user to make this change.")
         print(reason, file=sys.stderr)
         _print_json({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                             "permissionDecision": "deny",
                                             "permissionDecisionReason": reason}})
         _log_event({"event": "block", "tool_name": tool_name, "session_id": session_id,
-                    "source": "selfguard", "reason": self_block[:160]})
+                    "source": "selfguard", "reason": self_hit[:160]})
         return 2
+    if self_hit:
+        _NOTES.append(f"[credence WARN] {self_hit} Credence's state is changed only by the user or "
+                      "by the `credence` CLI; ask the user before doing this.")
+        _log_event({"event": "selfguard_would_block", "tool_name": tool_name,
+                    "session_id": session_id, "reason": self_hit[:160]})
 
     # --- Stage 3: requirement-based evaluation -----------------------------
     # Run before registry overlap so BLOCK from a formal requirement takes

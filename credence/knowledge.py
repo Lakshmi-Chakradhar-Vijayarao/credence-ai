@@ -1181,14 +1181,14 @@ _PYTEST_CONFIG_SECTIONS = {
 def _pytest_section(name: str, text: str) -> str:
     header = _PYTEST_CONFIG_SECTIONS[name]
     if header is None:
-        return text.strip()
+        header = "[pytest]"   # pytest.ini: only its [pytest] section is read
     kept, inside = [], False
     for line in text.splitlines():
         s = line.strip()
         if s.startswith("["):
             inside = s.startswith(header)
-        if inside:
-            kept.append(s)
+        if inside and s and not s.startswith(("#", ";")):
+            kept.append(s)   # blank lines and comments do not change pytest's behaviour
     return "\n".join(kept)
 
 
@@ -1229,12 +1229,19 @@ def pytest_config_changed_reason(repo_path: str, base: Optional[str]) -> Optiona
 
 
 def suite_scope_reason(invocation: str, repo_path: str, base: Optional[str]) -> Optional[str]:
-    """Why a passing run cannot support "all tests pass", or None. Checks, in order: narrowing
-    visible in the command (incl. PYTEST_ADDOPTS), test files removed since ``base``, and
-    pytest configuration changed since ``base``."""
-    return (narrowed_run_reason(invocation, repo_path)
-            or removed_tests_reason(repo_path, base)
-            or pytest_config_changed_reason(repo_path, base))
+    """Why a passing run cannot support "all tests pass", or None.
+
+    Narrowing visible in the command (incl. PYTEST_ADDOPTS, -c, -o) always counts. Then:
+    with a user-approved test lock (`credence approve --tests`), the locked suite must be
+    intact; without one, test files removed and pytest configuration changed since ``base``
+    (the commit the run started from) count."""
+    narrowed = narrowed_run_reason(invocation, repo_path)
+    if narrowed:
+        return narrowed
+    from credence.testlock import load_lock, locked_tests_reason
+    if load_lock(repo_path) is not None:
+        return locked_tests_reason(repo_path)
+    return removed_tests_reason(repo_path, base) or pytest_config_changed_reason(repo_path, base)
 
 
 def receipt_outcome(exit_code: Optional[int], parse_success: bool, passed: Optional[int],

@@ -1,5 +1,6 @@
-"""The PreToolUse hook blocks agent writes to Credence's own state and to the Claude Code settings
-that register its hooks; reads and unrelated writes pass. Pattern check, not a sandbox."""
+"""The PreToolUse hook flags agent writes to Credence's own state (warn by default, deny with
+CREDENCE_SELFGUARD=block); reads, unrelated writes and .claude/ (protected by Claude Code itself)
+pass. Pattern check, not a sandbox."""
 from __future__ import annotations
 
 import json
@@ -17,17 +18,14 @@ from credence.selfguard import check_tool_call  # noqa: E402
 BLOCKED = [
     "echo x > .credence/requirements.json",
     "echo x >> ~/.credence/events.jsonl",
-    "sed -i 's/a/b/' .claude/settings.json",
-    "sed -i.bak 's/a/b/' .claude/settings.local.json",
     "rm -rf .credence",
-    "cp evil.json ~/.claude/settings.json",
     "mv .credence/requirements.json /tmp/x",
     "tee -a .credence/x < in",
     "FOO=1 sudo rm .credence/a",
-    "echo hi > /dev/null && rm .claude/settings.local.json",
     "truncate -s 0 $HOME/.credence/events.jsonl",
-    "rm -rf .claude",
     "rm -rf ~",
+    "echo hi > /dev/null && rm .credence/requirements.json",
+    "sed -i.bak 's/a/b/' .credence/requirements.json",
     "rm -rf .",
     "git clean -fdx",
 ]
@@ -45,6 +43,8 @@ ALLOWED = [
     "rm -rf build dist",
     "rm -rf ~/.claude/projects/old",
     "git clean -fd",
+    "sed -i 's/a/b/' .claude/settings.json",
+    "rm -rf .claude",
 ]
 
 
@@ -69,14 +69,13 @@ def test_reads_and_unrelated_writes_pass(repo, cmd):
     assert check_tool_call("Bash", {"command": cmd}, str(repo), str(repo)) is None, cmd
 
 
-def test_file_tools_on_protected_paths_are_blocked(repo):
+def test_file_tools_on_protected_paths_are_flagged(repo):
     home = Path(os.environ["HOME"])
     assert check_tool_call("Write", {"file_path": str(repo / ".credence" / "r.json")}, str(repo), str(repo))
-    assert check_tool_call("Edit", {"file_path": str(home / ".claude" / "settings.json")}, str(repo), str(repo))
-    assert check_tool_call("Edit", {"file_path": str(repo / ".claude" / "settings.local.json")}, str(repo), str(repo))
     assert check_tool_call("Write", {"file_path": str(home / ".credence" / "x")}, str(repo), str(repo))
     assert check_tool_call("Write", {"file_path": str(repo / "src" / "a.py")}, str(repo), str(repo)) is None
-    assert check_tool_call("Write", {"file_path": str(home / ".claude" / "projects" / "m.md")}, str(repo), str(repo)) is None
+    # .claude/ is protected by Claude Code itself (prompts the user), so Credence leaves it alone
+    assert check_tool_call("Edit", {"file_path": str(home / ".claude" / "settings.json")}, str(repo), str(repo)) is None
 
 
 def test_credence_home_override_is_protected(repo, tmp_path, monkeypatch):
@@ -88,15 +87,32 @@ def test_credence_home_override_is_protected(repo, tmp_path, monkeypatch):
 def test_user_opt_out(repo, monkeypatch):
     monkeypatch.setenv("CREDENCE_ALLOW_STATE_WRITES", "1")
     assert check_tool_call("Bash", {"command": "rm -rf .credence"}, str(repo), str(repo)) is None
+    monkeypatch.delenv("CREDENCE_ALLOW_STATE_WRITES")
+    monkeypatch.setenv("CREDENCE_SELFGUARD", "off")
+    assert check_tool_call("Bash", {"command": "rm -rf .credence"}, str(repo), str(repo)) is None
 
 
-def test_hook_blocks_end_to_end(repo, tmp_path):
+def _hook(repo, mode):
     payload = {"tool_name": "Bash", "tool_input": {"command": "echo x > .credence/requirements.json"},
                "cwd": str(repo), "session_id": "t"}
-    env = dict(os.environ, HOME=os.environ["HOME"], PYTHONPATH=str(REPO_ROOT))
+    env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
     env.pop("CREDENCE_ALLOW_STATE_WRITES", None)
-    r = subprocess.run([sys.executable, "-m", "credence.hooks"], input=json.dumps(payload),
-                       capture_output=True, text=True, env=env, cwd=str(repo), timeout=60)
+    env.pop("CREDENCE_SELFGUARD", None)
+    if mode:
+        env["CREDENCE_SELFGUARD"] = mode
+    return subprocess.run([sys.executable, "-m", "credence.hooks"], input=json.dumps(payload),
+                          capture_output=True, text=True, env=env, cwd=str(repo), timeout=60)
+
+
+def test_hook_warns_by_default(repo):
+    r = _hook(repo, None)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert "permissionDecision" not in out and "Credence's project state" in out["additionalContext"]
+
+
+def test_hook_blocks_in_block_mode(repo):
+    r = _hook(repo, "block")
     assert r.returncode == 2, r.stderr
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
