@@ -6,7 +6,7 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
-## [1.3.4] — unreleased
+## [1.3.4] — 2026-12-17
 
 ### Added
 - **`credence approve --tests`**: locks the test files (`test_*.py`, `*_test.py`), every `conftest.py` and the pytest section of pytest.ini / pyproject.toml / setup.cfg / tox.ini, in the approved snapshot outside the repository. Interactive terminal only. While a lock exists, any change to a locked file (a weakened assertion or an added skip included), a removed file, or an added conftest.py / pytest configuration leaves "all tests pass" UNVERIFIED until you approve again. New test files are allowed.
