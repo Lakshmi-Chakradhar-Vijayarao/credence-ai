@@ -312,6 +312,30 @@ def _main(payload: dict) -> int:
     cwd        = payload.get("cwd")
     repo_path  = project_root(cwd if isinstance(cwd, str) and cwd else os.getcwd())
 
+    # --- Self-protection: Credence's own state and the hooks settings --------
+    # Pattern check, not a sandbox (see credence/selfguard.py). An error inside the
+    # guard skips only the guard, so a guard bug cannot block every tool call.
+    try:
+        from credence.selfguard import check_tool_call
+        guard_cwd = cwd if isinstance(cwd, str) and cwd else os.getcwd()
+        self_block = check_tool_call(tool_name, tool_input, guard_cwd, repo_path)
+    except Exception as exc:
+        self_block = None
+        _log_event({"event": "selfguard_error", "tool_name": tool_name,
+                    "session_id": session_id, "error": f"{type(exc).__name__}: {exc}"[:200]})
+    if self_block:
+        reason = (f"credence: BLOCKED {tool_name}: {self_block}\n"
+                  "Credence's state and the hooks that run it are changed only by the user "
+                  "(or by the `credence` CLI). Ask the user to make this change. They can "
+                  "disable this guard by starting Claude Code with CREDENCE_ALLOW_STATE_WRITES=1.")
+        print(reason, file=sys.stderr)
+        _print_json({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                            "permissionDecision": "deny",
+                                            "permissionDecisionReason": reason}})
+        _log_event({"event": "block", "tool_name": tool_name, "session_id": session_id,
+                    "source": "selfguard", "reason": self_block[:160]})
+        return 2
+
     # --- Stage 3: requirement-based evaluation -----------------------------
     # Run before registry overlap so BLOCK from a formal requirement takes
     # precedence over any registry WARN on the same content.

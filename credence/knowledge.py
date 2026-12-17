@@ -949,6 +949,10 @@ _NARROWING_FLAGS = {
     "--deselect": "--deselect", "--ignore": "--ignore", "--ignore-glob": "--ignore-glob",
     "--co": "--co (collect only)", "--collect-only": "--collect-only",
 }
+# ini settings that change which tests are collected or selected; overriding one with
+# -o / --override-ini can narrow the run without a visible filter flag.
+_COLLECTION_INI_KEYS = {"addopts", "testpaths", "python_files", "python_classes", "python_functions",
+                        "norecursedirs", "markers", "filterwarnings", "empty_parameter_set_mark"}
 # pytest options that take a separate value, so the value is not mistaken for a test path.
 _VALUE_OPTIONS = {
     "-k", "-m", "-p", "-c", "-o", "-W", "-n", "-r", "--tb", "--maxfail", "--rootdir",
@@ -1035,6 +1039,11 @@ def narrowed_run_reason(invocation: str, repo_path: str) -> Optional[str]:
     tokens, start = _pytest_tokens(invocation)
     if start is None:
         return None  # not a recognisable pytest command: scope cannot be judged from it
+    for tok in tokens[:start]:
+        # `PYTEST_ADDOPTS=... pytest` (inline, or recorded by `credence test` from its
+        # environment): options that can narrow the run without appearing after pytest.
+        if tok.startswith("PYTEST_ADDOPTS=") and tok.split("=", 1)[1].strip():
+            return f"PYTEST_ADDOPTS was set ({tok.split('=', 1)[1].strip()[:60]}), which can narrow the run"
     args = tokens[start:]
     positional: list[str] = []
     i = 0
@@ -1047,6 +1056,18 @@ def narrowed_run_reason(invocation: str, repo_path: str) -> Optional[str]:
             name = a.split("=", 1)[0]
             if name in _NARROWING_FLAGS:
                 return f"the run used {_NARROWING_FLAGS[name]}"
+            if name in ("-c", "--config-file") or (a.startswith("-c") and not a.startswith("--") and len(a) > 2):
+                return "the run used an alternate pytest config file (-c / --config-file)"
+            if name in ("-o", "--override-ini") or (a.startswith("-o") and not a.startswith("--") and len(a) > 2):
+                if "=" in a and name == "--override-ini":
+                    val = a.split("=", 1)[1]
+                elif len(a) > 2 and not a.startswith("--"):
+                    val = a[2:]
+                else:
+                    val = args[i + 1] if i + 1 < len(args) else ""
+                key = val.split("=", 1)[0].strip()
+                if key in _COLLECTION_INI_KEYS:
+                    return f"the run overrode the pytest setting {key} (-o / --override-ini)"
             for short in ("-k", "-m"):
                 if a.startswith(short) and len(a) > 2 and not a.startswith("--"):
                     return f"the run used {_NARROWING_FLAGS[short]}"
@@ -1078,6 +1099,142 @@ def narrowed_run_reason(invocation: str, repo_path: str) -> Optional[str]:
         return (f"the run was limited to {', '.join(positional)}; "
                 f"{len(uncovered)} test file(s) elsewhere were not run")
     return None
+
+
+def _git_out(repo_path: str, *args: str) -> Optional[str]:
+    import subprocess
+    try:
+        r = subprocess.run(["git", *args], cwd=repo_path, capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _tree_blobs(repo_path: str, base: str) -> Optional[dict[str, str]]:
+    """{path: blob id} for every file in commit ``base``, or None if git cannot read it."""
+    out = _git_out(repo_path, "ls-tree", "-r", "-z", base)
+    if out is None:
+        return None
+    blobs: dict[str, str] = {}
+    for entry in out.split("\0"):
+        if "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        parts = meta.split()
+        if len(parts) == 3 and parts[1] == "blob":
+            blobs[path] = parts[2]
+    return blobs
+
+
+def _blob_of(repo_path: str, rel: str) -> Optional[str]:
+    out = _git_out(repo_path, "hash-object", "--", rel)
+    return out.strip() if out else None
+
+
+def removed_tests_reason(repo_path: str, base: Optional[str]) -> Optional[str]:
+    """
+    Reason when test files present in commit ``base`` are gone from the working tree.
+
+    A test file counts as still there when a file with identical contents exists under a
+    name pytest collects by default (test_*.py / *_test.py). Renaming test_pay.py to
+    pay_disabled.py switches the test off, so it counts as removed. Weakened assertions
+    inside a file that still exists are not detected. Deletions committed before ``base``
+    are not visible. None when there is no git history to compare with.
+    """
+    if not base:
+        return None
+    blobs = _tree_blobs(repo_path, base)
+    if blobs is None:
+        return None
+    before = {p: b for p, b in blobs.items() if _is_test_file(p)}
+    gone = [p for p in before if not os.path.isfile(os.path.join(repo_path, p))]
+    if not gone:
+        return None
+    now = _source_files(repo_path) or []
+    candidates = [f for f in now if _is_test_file(f) and f not in before
+                  and os.path.isfile(os.path.join(repo_path, f))]
+    unclaimed = {f: _blob_of(repo_path, f) for f in candidates}
+    removed = []
+    for p in gone:
+        match = next((f for f, b in unclaimed.items() if b and b == before[p]), None)
+        if match is None:
+            removed.append(p)
+        else:
+            del unclaimed[match]
+    if not removed:
+        return None
+    shown = ", ".join(removed[:3]) + (f" and {len(removed) - 3} more" if len(removed) > 3 else "")
+    return (f"{len(removed)} test file(s) present at commit {base[:8]} are missing or no longer "
+            f"collected: {shown}")
+
+
+# pytest configuration that can change which tests run. For shared files only the
+# pytest section is compared, so unrelated edits (dependencies, other tools) are ignored.
+_PYTEST_CONFIG_SECTIONS = {
+    "pytest.ini": None,               # whole file
+    "pyproject.toml": "[tool.pytest",
+    "setup.cfg": "[tool:pytest]",
+    "tox.ini": "[pytest]",
+}
+
+
+def _pytest_section(name: str, text: str) -> str:
+    header = _PYTEST_CONFIG_SECTIONS[name]
+    if header is None:
+        return text.strip()
+    kept, inside = [], False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            inside = s.startswith(header)
+        if inside:
+            kept.append(s)
+    return "\n".join(kept)
+
+
+def pytest_config_changed_reason(repo_path: str, base: Optional[str]) -> Optional[str]:
+    """
+    Reason when pytest configuration differs from commit ``base``: the pytest section of
+    pytest.ini / pyproject.toml / setup.cfg / tox.ini at the repository root, or any
+    conftest.py added, removed or changed. Such changes can deselect or skip tests
+    (addopts, testpaths, python_files, collect_ignore, collection hooks) without anything
+    visible in the command. None when there is no git history to compare with.
+    """
+    if not base:
+        return None
+    blobs = _tree_blobs(repo_path, base)
+    if blobs is None:
+        return None
+    changed: list[str] = []
+    for name in _PYTEST_CONFIG_SECTIONS:
+        was = _git_out(repo_path, "show", f"{base}:{name}") if name in blobs else ""
+        try:
+            with open(os.path.join(repo_path, name), encoding="utf-8", errors="replace") as fh:
+                is_ = fh.read()
+        except OSError:
+            is_ = ""
+        if _pytest_section(name, was or "") != _pytest_section(name, is_):
+            changed.append(name)
+    conf_before = {p: b for p, b in blobs.items() if os.path.basename(p) == "conftest.py"}
+    conf_now = [f for f in (_source_files(repo_path) or [])
+                if os.path.basename(f) == "conftest.py" and os.path.isfile(os.path.join(repo_path, f))]
+    for p in sorted(set(conf_before) | set(conf_now)):
+        exists = os.path.isfile(os.path.join(repo_path, p))
+        if (p in conf_before) != exists or (exists and _blob_of(repo_path, p) != conf_before.get(p)):
+            changed.append(p)
+    if not changed:
+        return None
+    return (f"pytest configuration differs from commit {base[:8]} ({', '.join(changed[:4])}); "
+            "a configuration change can deselect or skip tests")
+
+
+def suite_scope_reason(invocation: str, repo_path: str, base: Optional[str]) -> Optional[str]:
+    """Why a passing run cannot support "all tests pass", or None. Checks, in order: narrowing
+    visible in the command (incl. PYTEST_ADDOPTS), test files removed since ``base``, and
+    pytest configuration changed since ``base``."""
+    return (narrowed_run_reason(invocation, repo_path)
+            or removed_tests_reason(repo_path, base)
+            or pytest_config_changed_reason(repo_path, base))
 
 
 def receipt_outcome(exit_code: Optional[int], parse_success: bool, passed: Optional[int],
@@ -1189,6 +1346,11 @@ def run_test_command(
     dirty_before = _git_dirty(repo_path)
 
     invocation = _redact(" ".join(test_args)) or ""
+    _addopts = os.environ.get("PYTEST_ADDOPTS", "").strip()
+    if _addopts:
+        # Recorded so the receipt shows options that never appeared in the command.
+        import shlex as _shlex
+        invocation = f"PYTEST_ADDOPTS={_shlex.quote(_redact(_addopts) or '')} {invocation}"
 
     # Execute
     try:

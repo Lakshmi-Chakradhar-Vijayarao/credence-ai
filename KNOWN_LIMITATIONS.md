@@ -56,9 +56,30 @@ not been run, the result is `UNVERIFIED`, not `VERIFIED`.
 
 ### L7: Weakened tests not detected (B14)
 
-Credence does not currently detect when an agent removes or weakens assertions in test files.
-It detects that test *files* changed and flags requirements as potentially stale, but does
-not analyze assertion counts before and after. Planned for a future sprint.
+Credence does not detect weakened assertions inside a test file that still exists. It does
+not analyze assertion counts before and after.
+
+Partly covered (unreleased): a passing full-suite receipt does not verify "all tests pass" when,
+compared with the commit the run started from,
+- test files are missing, or were renamed to a name pytest does not collect by default
+  (`test_pay.py` → `pay_disabled.py`);
+- pytest configuration changed: the pytest section of pytest.ini / pyproject.toml / setup.cfg /
+  tox.ini, or any conftest.py added, removed or changed;
+- or `PYTEST_ADDOPTS` was set for the run, the command used `-c` / `--config-file`, or it
+  overrode a collection setting with `-o` / `--override-ini` (addopts, testpaths, python_files, ...).
+
+Limit: the baseline is the run's starting commit, so a deletion or configuration change that was
+committed before the run is not seen.
+
+### L7a: Self-protection is a pattern check (unreleased)
+
+The PreToolUse hook blocks agent writes to `.credence/`, the Credence home and
+`.claude/settings*.json`. Write/Edit are judged by target path. Bash is judged by command text:
+redirection, tee, `sed -i`, rm, mv, cp destination, truncate and similar. Deleting a directory
+that contains protected state (`rm -rf .claude`, `rm -rf ~`, `git clean -x`) is blocked too. A `cd`
+earlier in the same command is not followed. A script, an
+interpreter one-liner or an unusual tool can still write these paths. The user can disable the
+guard with `CREDENCE_ALLOW_STATE_WRITES=1`.
 
 ---
 
