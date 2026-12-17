@@ -99,3 +99,11 @@ def test_hook_blocks_end_to_end(repo, tmp_path):
                        capture_output=True, text=True, env=env, cwd=str(repo), timeout=60)
     assert r.returncode == 2, r.stderr
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_windows_paths_split_without_mangling(monkeypatch):
+    """On Windows, backslashes are path separators; POSIX splitting would eat them (CI, 17 Dec)."""
+    import credence.selfguard as sg
+    monkeypatch.setattr(sg.os, "name", "nt")
+    assert sg._split(r'rm -r C:\Users\me\.credence\projects') == ["rm", "-r", r"C:\Users\me\.credence\projects"]
+    assert sg._split(r'rm "C:\Program Files\x"') == ["rm", r"C:\Program Files\x"]

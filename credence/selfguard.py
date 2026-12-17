@@ -63,16 +63,25 @@ def _without_quoted_prose(command: str) -> str:
     return re.sub(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'", repl, command)
 
 
+def _split(segment: str) -> list[str]:
+    """Shell words of one simple command. On Windows, backslashes are path separators, not
+    escapes, so POSIX splitting would mangle C:\\Users\\... paths."""
+    try:
+        if os.name == "nt":
+            return [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "\"'" else w
+                    for w in shlex.split(segment, posix=False)]
+        return shlex.split(segment, posix=True)
+    except ValueError:
+        return segment.split()
+
+
 def bash_write_targets(command: str) -> list[str]:
     """Paths a shell command would write, as far as the command text shows."""
     text = _without_quoted_prose(_without_heredoc_bodies(command))
     targets: list[str] = [m.group(1).strip("\"'") for m in _REDIRECT.finditer(text)]
     for segment in _SEPARATORS.split(text):
         seg = _REDIRECT.sub(" ", segment)
-        try:
-            tokens = shlex.split(seg, posix=True)
-        except ValueError:
-            tokens = seg.split()
+        tokens = _split(seg)
         while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
             tokens = tokens[1:]            # leading VAR=value assignments
         while tokens and tokens[0] in ("sudo", "command", "env", "nohup", "time"):
@@ -103,11 +112,10 @@ def _resolve(path: str, cwd: str) -> Path:
 
 
 def _within(p: Path, root: Path) -> bool:
-    try:
-        p.relative_to(root)
-        return True
-    except ValueError:
-        return False
+    """True when p is root or inside it. Case-insensitive where the OS is (Windows)."""
+    a = os.path.normcase(os.path.normpath(str(p)))
+    r = os.path.normcase(os.path.normpath(str(root)))
+    return a == r or a.startswith(r.rstrip("\\/") + os.sep)
 
 
 def protected_reason(path: str, cwd: str, repo_path: str, deletes: bool = False) -> Optional[str]:
@@ -124,7 +132,7 @@ def protected_reason(path: str, cwd: str, repo_path: str, deletes: bool = False)
                                 (repo / ".claude" / "settings.json", "a directory containing the hooks settings"),
                                 (Path(os.path.expanduser("~")) / ".claude" / "settings.json",
                                  "a directory containing the hooks settings")):
-            if p != protected and _within(protected, p):
+            if not _within(p, protected) and _within(protected, p):
                 return what
     if _within(p, home):
         return f"Credence's per-user state ({home})"
