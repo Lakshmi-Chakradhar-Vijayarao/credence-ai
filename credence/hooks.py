@@ -56,6 +56,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 
 
 # ---------------------------------------------------------------------------
@@ -100,11 +102,50 @@ _MIN_OVERLAP = 2   # word overlap needed when the constraint carries no number
 _NUMBER_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?![\d.,]*\d)")
 
 
+# Tokens that appear in almost every shell / GitHub / git call. They say nothing
+# about what a claim is about, so overlap on them never counts.
+_BOILERPLATE = frozenset({
+    "bash", "command", "description", "echo", "cat", "sed", "grep", "awk", "jq", "curl",
+    "gh", "api", "repos", "repo", "comments", "comment", "body", "issues", "issue", "pulls",
+    "pull", "github", "com", "http", "https", "www", "git", "commit", "push", "status",
+    "diff", "log", "branch", "main", "master", "origin", "python", "python3", "pytest", "pip",
+    "install", "venv", "bin", "usr", "var", "tmp", "private", "users", "user", "home",
+    "desktop", "documents", "downloads", "folders", "library", "json", "yaml", "md", "txt",
+    "method", "post", "patch", "put", "delete", "field", "input", "header", "accept",
+    "application", "content", "message", "type", "name", "args", "arguments", "tool",
+    "export", "path", "env", "dev", "null", "head", "tail", "find", "mkdir", "touch",
+    "cwd", "stdin", "stdout", "stderr", "tee", "sleep", "then",
+    "scratchpad", "claude", "chakrivijayarao", "oss", "work",
+})
+
+_DOMAIN_KW = frozenset({
+    "rate", "limit", "limits", "timeout", "quota", "ttl", "retry", "retries", "expiry",
+    "expire", "expires", "price", "pricing", "cost", "capacity", "concurrency", "latency",
+    "sla", "budget", "port", "token", "tokens", "key", "version", "threshold", "lifetime",
+    "interval", "max", "maxretries", "batch", "epochs", "seed",
+})
+
+# Identifiers: snake_case / CONSTANT_NAME, camelCase, dotted.name, hex ids, versions.
+_IDENT_RE = re.compile(
+    r"\b[A-Za-z]+(?:_[A-Za-z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b"
+    r"|\b[A-Za-z_]\w+(?:\.[A-Za-z_]\w+)+\b|\bv\d+(?:\.\d+)*\b|\b\d+\.\d+\.\d+\b")
+_PATH_RE = re.compile(
+    r"(?:[\w.~-]*/)+[\w.-]+|\b[\w-]+\.(?:py|md|json|ya?ml|toml|tsx?|jsx?|tex|txt|cfg|ini|sh|rs|go|db)\b")
+
+
 def _tokenise(text: str) -> set[str]:
     """Lower-case word tokens; underscores split (RATE_LIMIT -> rate, limit);
     punctuation stripped; stopwords and tokens shorter than 3 chars removed."""
     words = re.sub(r"[^\w\s]|_", " ", text.lower()).split()
     return {w for w in words if w not in _STOPWORDS and len(w) >= 3}
+
+
+def _identifiers(text: str) -> set[str]:
+    return {m.group(0).lower() for m in _IDENT_RE.finditer(text)}
+
+
+def _paths(text: str) -> set[str]:
+    return {m.group(0).lower() for m in _PATH_RE.finditer(text) if len(m.group(0)) >= 4}
 
 
 def _numbers(text: str) -> set[str]:
@@ -121,24 +162,115 @@ def _numbers(text: str) -> set[str]:
 
 
 def _matches(constraint_text: str, action_text: str) -> tuple[bool, list[str]]:
-    """Value-level match.
+    """Subject/value match. Generic and boilerplate words never count.
 
-    - Constraint states a number: block only if that number appears in the action
-      AND at least one content word is shared (a bare "3" is not enough).
-    - Constraint states no number: fall back to >= _MIN_OVERLAP shared words.
+    - Claim states a number: that number must appear in the action AND at least one
+      specific (non-boilerplate) content word is shared. A single-digit number needs
+      two shared words or one domain keyword (a bare "3" or "5" is everywhere).
+    - Claim names an identifier (RATE_LIMIT, maxRetries, v2): the action must name it.
+    - Otherwise: >= _MIN_OVERLAP shared specific words, at least one a domain keyword.
     Returns (matched, evidence tokens).
     """
-    c_words, a_words = _tokenise(constraint_text), _tokenise(action_text)
+    c_words = _tokenise(constraint_text) - _BOILERPLATE
+    a_words = _tokenise(action_text) - _BOILERPLATE
     overlap = c_words & a_words
     c_nums = _numbers(constraint_text)
     if c_nums:
         shared_nums = c_nums & _numbers(action_text)
-        if shared_nums and overlap:
+        strong = any(len(n) >= 2 for n in shared_nums)
+        if shared_nums and overlap and (strong or len(overlap) >= 2 or overlap & _DOMAIN_KW):
             return True, sorted(shared_nums) + sorted(overlap)[:5]
         return False, []
-    if len(overlap) >= _MIN_OVERLAP:
+    shared_ids = _identifiers(constraint_text) & _identifiers(action_text)
+    if shared_ids and overlap:
+        return True, sorted(shared_ids) + sorted(overlap)[:4]
+    if len(overlap) >= _MIN_OVERLAP and overlap & _DOMAIN_KW:
         return True, sorted(overlap)[:6]
     return False, []
+
+
+def _names_exact_value(constraint_text: str, action_text: str) -> bool:
+    """The action names every value (number, identifier) the claim states."""
+    nums, ids = _numbers(constraint_text), _identifiers(constraint_text)
+    if not nums and not ids:
+        return False
+    return nums <= _numbers(action_text) and ids <= _identifiers(action_text)
+
+
+def _ts(value) -> float | None:
+    try:
+        return datetime.datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _max_age_days() -> float:
+    try:
+        return float(os.environ.get("CREDENCE_WARN_MAX_AGE_DAYS", "7"))
+    except ValueError:
+        return 7.0
+
+
+def _is_current(claim: dict, session_id: str, action_text: str, now: float | None = None) -> bool:
+    """Warn only for claims from this session, touched within the age window, or
+    that name a file the action also names."""
+    if claim.get("session_id") == session_id:
+        return True
+    now = now if now is not None else time.time()
+    stamps = [t for t in (_ts(claim.get("updated_at")), _ts(claim.get("created_at"))) if t]
+    if stamps and now - max(stamps) <= _max_age_days() * 86400:
+        return True
+    low = action_text.lower()
+    return any(p in low for p in _paths(claim.get("content", "")))
+
+
+def _short(content: str, limit: int = 80) -> str:
+    """Readable short form: markers stripped, whitespace collapsed, cut at a word boundary."""
+    s = re.sub(r"^\[(?:stale|AI-generated):[^\]]+\]\s*", "", content or "")
+    s = " ".join(s.split())
+    if len(s) <= limit:
+        return s
+    cut = s[:limit].rsplit(" ", 1)[0] or s[:limit]
+    return cut.rstrip(",;:.-") + "…"
+
+
+def _shown_path() -> str:
+    return os.path.join(_EVENTS_DIR, "warned.json")
+
+
+def _load_shown(session_id: str) -> dict:
+    if os.environ.get("CREDENCE_NO_LOG"):
+        return {}
+    try:
+        with open(_shown_path()) as fh:
+            return dict(json.load(fh).get(session_id, {}))
+    except Exception:
+        return {}
+
+
+def _save_shown(session_id: str, ids: list[str]) -> None:
+    """Remember which claims were shown in this session (best effort, bounded)."""
+    if os.environ.get("CREDENCE_NO_LOG"):
+        return
+    try:
+        try:
+            with open(_shown_path()) as fh:
+                data = json.load(fh)
+        except Exception:
+            data = {}
+        sess = data.setdefault(session_id, {})
+        now = time.time()
+        for i in ids:
+            sess[i] = now
+        for sid in sorted(data, key=lambda k: max(data[k].values(), default=0))[:-20]:
+            data.pop(sid, None)    # keep the 20 most recent sessions
+        os.makedirs(_EVENTS_DIR, exist_ok=True)
+        tmp = _shown_path() + f".{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, _shown_path())
+    except Exception:
+        pass
 
 
 def _flatten(obj, depth: int = 0) -> str:
@@ -190,15 +322,12 @@ def _emit_warn(warnings: list[dict], tool_name: str, session_id: str) -> None:
     Claude Code hook protocol: exit 0 with JSON on stdout passes additionalContext
     to the model alongside the tool result without blocking the action.
     """
-    def _clean(s: str) -> str:
-        s = re.sub(r'^\[stale:[^\]]+\]\s*', '', s)
-        s = re.sub(r'^\[AI-generated:[^\]]+\]\s*', '', s)
-        return s
-
-    reasons = "; ".join(_clean(w["content"])[:80] for w in warnings[:3])
+    reasons = "; ".join(
+        f'[{str(w.get("constraint_id", ""))[:8]}] "{_short(w["content"])}"' for w in warnings[:3])
+    more = f" (+{len(warnings) - 3} more)" if len(warnings) > 3 else ""
     context = (
         f"[credence WARN] {len(warnings)} unverified value(s) overlap this {tool_name} call. "
-        f"Values: {reasons}. "
+        f"Values: {reasons}{more}. "
         "Verify before shipping (credence_constraints to see all pending). "
         "This is advisory — the action is proceeding."
     )
@@ -411,43 +540,55 @@ def _main(payload: dict) -> int:
             _fail(f"{type(exc).__name__}: {exc}")
 
     # --- Registry overlap check (advisory WARN only) -----------------------
-    if not os.path.exists(db_path):
-        return 0
-
+    # Runs under a time budget: registry access can stall (a database on a
+    # cloud-synced folder). On budget exhaustion the advisory check is skipped and
+    # logged; the formal requirement checks above are not affected.
+    budget = _advisory_budget()
     try:
-        from credence.registry import CredenceRegistry
-        from credence._resolve import resolve_scope_id
-        registry  = CredenceRegistry(db_path)
-        # Same visibility contract as the MCP tools: this session OR this repository.
-        uncertain = registry.list_open(session_id, resolve_scope_id(repo_path))
+        done, result = _run_with_budget(
+            lambda: _advisory_candidates(db_path, session_id, repo_path, action_text), budget)
     except Exception:
         return 0
+    if not done:
+        _STUCK[0] = True
+        _log_event({"event": "advisory_skipped", "tool_name": tool_name, "session_id": session_id,
+                    "reason": "time_budget", "budget_s": budget})
+        return 0
+    if result is None:
+        return 0
+    n_open, candidates = result
 
-    if not uncertain:
+    if not n_open:
         _log_event({"event": "allow", "tool_name": tool_name, "session_id": session_id,
                     "constraints": 0})
         return 0
 
     # --- Overlap detection --------------------------------------------------
+    shown = _load_shown(session_id)
     overlapping = []
-    for c in uncertain:
+    for c in candidates:
         matched, evidence = _matches(c.get("content", ""), action_text)
-        if matched:
-            overlapping.append({
-                "constraint_id": c["constraint_id"],
-                "content":       c["content"][:120],
-                "overlap":       evidence,
-                "zone":          c.get("zone", "UNKNOWN"),
-            })
+        if not matched:
+            continue
+        # Show a claim once per session unless the action names its exact value.
+        if c["constraint_id"] in shown and not _names_exact_value(c.get("content", ""), action_text):
+            continue
+        overlapping.append({
+            "constraint_id": c["constraint_id"],
+            "content":       c["content"][:300],
+            "overlap":       evidence,
+            "zone":          c.get("zone", "UNKNOWN"),
+        })
 
     if not overlapping:
         _log_event({"event": "allow", "tool_name": tool_name, "session_id": session_id,
-                    "constraints": len(uncertain)})
+                    "constraints": n_open})
         return 0
 
     # Registry overlap is WARN only (VERIFICATION_CONTRACT §4): exit 0 with
     # additionalContext so the model is informed but the action proceeds.
     _emit_warn(overlapping, tool_name, session_id)
+    _save_shown(session_id, [o["constraint_id"] for o in overlapping[:3]])
 
     _log_event({
         "event":      "warn",
@@ -463,5 +604,64 @@ def _main(payload: dict) -> int:
     return 0  # WARN — do not block
 
 
+def _advisory_budget() -> float:
+    try:
+        return max(0.05, float(os.environ.get("CREDENCE_ADVISORY_BUDGET_S", "3")))
+    except ValueError:
+        return 3.0
+
+
+# Set when the budgeted worker did not finish: a thread may still be blocked in I/O.
+_STUCK: list[bool] = [False]
+
+
+def _run_with_budget(fn, budget: float):
+    """Run fn in a daemon thread; (False, None) if it did not finish within budget."""
+    box: dict = {}
+
+    def _target():
+        try:
+            box["r"] = fn()
+        except BaseException as exc:   # surfaced to the caller below
+            box["e"] = exc
+
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    t.join(budget)
+    if t.is_alive():
+        return False, None
+    if "e" in box:
+        raise box["e"]
+    return True, box.get("r")
+
+
+def _advisory_candidates(db_path: str, session_id: str, repo_path: str, action_text: str):
+    """(open claim count, claims that are current enough to warn about), or None when
+    there is no registry or it cannot be read."""
+    try:
+        if not os.path.exists(db_path):
+            return None
+        from credence.registry import CredenceRegistry
+        from credence._resolve import resolve_scope_id
+        registry = CredenceRegistry(db_path, timeout=1.0)
+        # Same visibility contract as the MCP tools: this session OR this repository.
+        uncertain = registry.list_open(session_id, resolve_scope_id(repo_path))
+    except Exception:
+        return None
+    now = time.time()
+    # Rows registered before the registration filter (requests, plans, pasted logs)
+    # are not claims; they never warn.
+    from credence.observer import is_checkable_claim
+    return len(uncertain), [c for c in uncertain
+                            if _is_current(c, session_id, action_text, now)
+                            and is_checkable_claim(c.get("content", ""))]
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    _rc = main()
+    if _STUCK[0]:
+        # A budgeted worker is still blocked in I/O; do not wait for it at exit.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(_rc)
+    sys.exit(_rc)

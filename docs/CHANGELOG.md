@@ -6,6 +6,20 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **The advisory `[credence WARN] N unverified value(s) overlap` is now rare and relevant.** Observed on 26 Dec 2026: every warning in a session listed old user instructions registered as claims.
+  - The observer registers only sentences that assert a checkable value (a number, version, duration or identifier). Requests, plans, to-dos, questions, harness markup and pasted logs are not registered. Hedged statements with no value ("probably a race condition") are no longer registered.
+  - Overlap needs the claim's own number or identifier plus a shared content word. Shell, git and GitHub boilerplate (`gh`, `api`, `repos`, `comments`, `body`, `jq`, `echo`, `tmp`, `users`...) never counts. A claim with no number or identifier needs two shared words, one a domain keyword.
+  - A claim warns only if it is from this session, was registered or touched within 7 days (`CREDENCE_WARN_MAX_AGE_DAYS`), or names a file the action names. Rows registered before this filter that are not checkable claims never warn.
+  - Each claim is shown once per session unless the action names every value it states.
+  - Warnings show the claim id and a short form cut at a word boundary.
+- **Time budget.** The advisory registry check runs under a budget (`CREDENCE_ADVISORY_BUDGET_S`, default 3 s) and opens SQLite with a 1 s timeout. If the registry stalls, the advisory check is skipped and an `advisory_skipped` event is logged; the call is not failed. Formal requirement checks are unchanged and keep blocking.
+
+### Added
+- `credence doctor` reports the registry location and warns when it lives in a cloud-synced folder (iCloud Desktop/Documents, Dropbox, OneDrive, Google Drive).
+
 ## [1.3.4] — 2026-12-17
 
 ### Added

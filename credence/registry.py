@@ -166,13 +166,15 @@ class CredenceRegistry:
     db_path: path to SQLite file. Use ":memory:" for tests.
     """
 
-    def __init__(self, db_path: str = "epistemic_registry.db"):
+    def __init__(self, db_path: str = "epistemic_registry.db", timeout: float | None = None):
         from credence._resolve import assert_test_isolation
         assert_test_isolation(db_path)
         self._db_path = db_path
         self._write_lock = threading.RLock()  # reentrant — register() holds it across nested calls
         self._conn    = _SerializedConnection(
-            sqlite3.connect(db_path, check_same_thread=False), self._write_lock)
+            sqlite3.connect(db_path, check_same_thread=False,
+                            **({"timeout": timeout} if timeout is not None else {})),
+            self._write_lock)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._migrate()

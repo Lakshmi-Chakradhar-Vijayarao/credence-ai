@@ -168,8 +168,11 @@ def test_number_plus_shared_word_blocks():
 
 
 def test_numberless_constraint_needs_two_words():
-    assert _matches("probably a race condition in the scheduler", "fix scheduler race")[0]
-    assert not _matches("probably a race condition in the scheduler", "fix scheduler")[0]
+    # A claim with no number or identifier needs two shared words, one of them a
+    # domain keyword; generic words such as "scheduler" or "race" never count alone.
+    assert _matches("probably a scheduler timeout race", "fix scheduler timeout race")[0]
+    assert not _matches("probably a scheduler timeout race", "fix scheduler")[0]
+    assert not _matches("probably a race condition in the scheduler", "fix scheduler race")[0]
 
 
 def test_no_registry_passes_through(tmp_path):

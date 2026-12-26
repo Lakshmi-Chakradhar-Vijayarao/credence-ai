@@ -117,8 +117,65 @@ _NUMERIC_RE   = re.compile(r'\b\d+(?:\.\d+)?')
 _URL_CTX_RE   = re.compile(r'(?:://|[?=&/]v?)\d')
 
 
+# A claim must state a checkable value: a number (with or without a unit), a
+# version, a duration, or an identifier (snake_case, CONSTANT_NAME, camelCase,
+# dotted.name, hex id, path, URL). Requests, plans, questions and to-dos carry
+# none of that and made the PreToolUse overlap warning irrelevant.
+_VALUE_TOKEN_RE = re.compile(
+    r"(?<![\w.])v?\d+(?:[.,:]\d+)*(?:[a-zA-Z%/]+)?(?![\w])"        # 50, 3600s, 1.2.3, v2, 10:30
+    r"|\b[A-Za-z]+(?:_[A-Za-z0-9]+)+\b"                              # snake_case, CONSTANT_NAME
+    r"|\b[a-z]+[A-Z][A-Za-z0-9]*\b"                                  # camelCase
+    r"|\b[A-Za-z_]\w+(?:\.[A-Za-z_]\w+)+\b"                          # dotted.name, file.ext (not e.g.)
+    r"|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"           # hex id / sha
+)
+_PLAN_RE = re.compile(
+    r"\b(?:i|we)\s+(?:want|wanna|need\s+to|would\s+like|plan|am\s+going|are\s+going|have\s+to)\b"
+    r"|\bwant\s+you\s+to\b|\b(?:let'?s|lets)\b|\bwait\s+(?:before|until|for)\b"
+    r"|\bto-?do\b|\bnext\s+step\b|\b(?:can|could|would)\s+you\b|\bplease\b"
+    r"|\bgo\s+ahead\b|\bmake\s+sure\b",
+    re.IGNORECASE,
+)
+_IMPERATIVE_RE = re.compile(
+    r"^\s*(?:(?:then|and|also|now|so|ok|okay)[,\s]+)*"
+    r"(?:create|build|send|post|push|publish|draft|fix|implement|start|stop|delete|open|"
+    r"think|review|analy[sz]e|compare|give|get|need|want|take|put|move|copy|rename|"
+    r"install|deploy|release|submit|reply|email|ask|wait)\b", re.IGNORECASE)
+_WORD_DURATION_RE = re.compile(
+    r"\b(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|twelve|half\s+an?)\s+"
+    r"(?:second|minute|hour|day|week|month|year)s?\b", re.IGNORECASE)
+
+
+def _clause_is_checkable(t: str) -> bool:
+    from credence.attest import _REQUEST_RE
+    t = re.sub(r"^\s*\d+[.)]\s+", "", t.strip())     # list marker, not a value
+    if "?" in t or _REQUEST_RE.search(t) or _PLAN_RE.search(t) \
+            or _IMPERATIVE_RE.search(t):
+        return False
+    return bool(_VALUE_TOKEN_RE.search(t) or _WORD_DURATION_RE.search(t))
+
+
+def is_checkable_claim(text: str) -> bool:
+    """True when `text` asserts a checkable value: a number, version, duration or
+    identifier. False for requests, plans, to-dos and questions. A sentence passes
+    when any one clause (split at , ; but) does, so "Please use 30s, I think the
+    vendor max is 30." is still a claim. The subject is matched later, by the hook,
+    so a claim without one simply never overlaps."""
+    if "<" in text and ">" in text or "\t" in text or len(text.split()) > 60:   # markup / log / pasted block
+        return False
+    return any(_clause_is_checkable(c)
+               for c in re.split(r"[,;]|\s-\s|\bbut\b", text))
+
+
 def _classify(text: str) -> tuple[bool, str]:
     """Return (should_register, source_type) for a text fragment."""
+    ok, src = _classify_uncertain(text)
+    if ok and not is_checkable_claim(text):
+        return False, ""
+    return ok, src
+
+
+def _classify_uncertain(text: str) -> tuple[bool, str]:
+    """Uncertainty signal only (hedge, vendor attribution, ghost numeric)."""
     lower = text.lower()
 
     # Strong marker → register unconditionally
@@ -164,7 +221,7 @@ def observe(text: str, session_id: str, db_path: str, scope_id: str | None = Non
     if len(text) < 12:
         return False
 
-    should, source_type = _classify(text)
+    should, source_type = _classify_uncertain(text)   # cheap pre-check; sentences are filtered below
     if not should:
         return False
 
@@ -173,7 +230,7 @@ def observe(text: str, session_id: str, db_path: str, scope_id: str | None = Non
         reg = CredenceRegistry(db_path)
         registered = 0
         # Signals can be spread over two short sentences; keep short messages whole.
-        sentences = _qualifying_sentences(text) or ([text] if len(text) <= 300 else [])
+        sentences = _qualifying_sentences(text) or ([text] if len(text) <= 300 and is_checkable_claim(text) else [])
         for sentence in sentences:
             ok, src = _classify(sentence)
             reg.register(

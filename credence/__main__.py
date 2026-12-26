@@ -1643,6 +1643,23 @@ def _harness_protection(root: str) -> list[tuple[str, bool, str]]:
     ]
 
 
+def _synced_folder(path: str) -> str | None:
+    """Name of the cloud-synced folder a path lives in, or None. macOS Desktop and
+    Documents count only when iCloud Drive is on (its CloudDocs folder exists)."""
+    real = os.path.realpath(os.path.abspath(path))
+    home = os.path.expanduser("~")
+    for marker in ("Mobile Documents", "Dropbox", "OneDrive", "Google Drive", "GoogleDrive"):
+        if f"{os.sep}{marker}" in real:
+            return marker
+    icloud_on = os.path.isdir(os.path.join(home, "Library", "Mobile Documents", "com~apple~CloudDocs"))
+    if sys.platform == "darwin" and icloud_on:
+        for sub in ("Desktop", "Documents"):
+            base = os.path.join(home, sub)
+            if real == base or real.startswith(base + os.sep):
+                return f"~/{sub} (iCloud Drive)"
+    return None
+
+
 def run_doctor(repo_path: str) -> None:
     """credence doctor — installed / configured / observed / degraded, with fixes."""
     import credence as _c
@@ -1733,6 +1750,18 @@ def run_doctor(repo_path: str) -> None:
             fixes.append(snippet)
     reg = os.path.join(root, ob.REGISTRY_FILE)
     line("ok" if os.path.exists(reg) else "--", "Local registry", reg if os.path.exists(reg) else "not created yet (credence init creates it)")
+    try:
+        from credence._resolve import resolve_db_path
+        db = resolve_db_path({"cwd": root})
+        sync = _synced_folder(db)
+        line("!!" if sync else "ok", "Registry location", db)
+        if sync:
+            line("!!", "", f"inside {sync}: file access there can stall and delay every hook call")
+            fixes.append(f"The registry is in {sync}. Move it to a local folder and point CREDENCE_DB_PATH at it, "
+                         "e.g. `export CREDENCE_DB_PATH=~/.credence/registry.db` (the hook skips the advisory "
+                         "check after 3 s, but a stalled disk still slows every call).")
+    except Exception as e:   # informational only
+        line("??", "Registry location", f"could not be resolved ({type(e).__name__})")
     _hr()
     print(f"  Automatic protection: {integ['overall']}")
     if integ["overall"] == "ACTIVE" and not (n and trusted.trust_state == TrustState.APPROVED):
